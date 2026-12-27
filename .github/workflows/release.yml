@@ -2,75 +2,49 @@ name: Release
 
 on:
   push:
-    tags:
-      - 'v*' # 触发条件：推送 v* tag (例如 v0.2.0)
+    tags: ['v*']
 
 permissions:
   contents: write
 
 jobs:
-  build-tauri:
+  macos:
     runs-on: macos-latest
     env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      BUNDLE_DIR: target/aarch64-apple-darwin/release/bundle
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+      - uses: actions/checkout@v4
         with:
-          run_install: false
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: pnpm
-          cache-dependency-path: pnpm-lock.yaml
-
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-          shared-key: tauri-aarch64-apple-darwin
-          cache-on-failure: true
-
-      - name: Build and publish
-        uses: tauri-apps/tauri-action@v1
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify version and run offline regression tests
+        run: |
+          package=$(cargo pkgid --locked -p fanyifanyi)
+          [[ "$GITHUB_REF_NAME" == "v${package##*@}" ]]
+          cargo fmt --all -- --check
+          cargo test --locked --workspace
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Build Apple Silicon app, DMG and update archive
+        run: ./scripts/bundle-gpui.sh
+      - name: Install update signing tool
+        run: brew list --versions minisign >/dev/null || brew install minisign
+      - name: Sign and verify update archive
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
-          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
-          VITE_AUTH_REDIRECT_URL: ${{ vars.VITE_AUTH_REDIRECT_URL || 'fanyifanyi://auth/callback' }}
-        with:
-          tagName: ${{ github.ref_name }}
-          releaseName: 'fanyifanyi v__VERSION__'
-          releaseBody: |
-            ## fanyifanyi v__VERSION__
-
-            本次更新说明见 [CHANGELOG](https://github.com/sunven/fanyifanyi/blob/master/CHANGELOG.md)。
-          releaseDraft: false
-          prerelease: false
-          generateReleaseNotes: true
-          uploadUpdaterJson: true
-          retryAttempts: 2
-          args: '--target aarch64-apple-darwin --bundles dmg,app'
-
-      - name: Verify updater metadata
+        run: ./scripts/sign-update.sh "$BUNDLE_DIR"
+      - name: Check the release with the app's updater
+        run: BUNDLE_DIR="$PWD/$BUNDLE_DIR" cargo test --locked -p fanyifanyi -- --ignored --exact updater::tests::signed_release
+      - name: Publish release with all assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release download "$GITHUB_REF_NAME" -p latest.json -O /tmp/latest.json --clobber
-          jq -e '.version != null
-            and .platforms["darwin-aarch64"].url != null
-            and .platforms["darwin-aarch64"].signature != null' /tmp/latest.json > /dev/null
-          echo "✓ latest.json contains darwin-aarch64 entry"
+          gh release create "$GITHUB_REF_NAME" --verify-tag \
+            --title "fanyifanyi $GITHUB_REF_NAME" --generate-notes \
+            "$BUNDLE_DIR/fanyifanyi_${GITHUB_REF_NAME#v}_aarch64.dmg" \
+            "$BUNDLE_DIR/fanyifanyi.app.tar.gz" "$BUNDLE_DIR/fanyifanyi.app.tar.gz.sig" \
+            "$BUNDLE_DIR/latest.json"

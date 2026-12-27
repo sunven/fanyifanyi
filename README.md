@@ -1,191 +1,58 @@
-# fanyifanyi (翻译翻译)
+# 翻译翻译 · fanyifanyi
 
-一款基于 Tauri v2 + React + TypeScript 构建的桌面翻译和词典应用。
+面向 Apple Silicon Mac 的中英翻译和英文查词应用，使用 Rust、GPUI 和 GPUI Component 构建。
 
-提供 AI 驱动的翻译功能（使用 OpenAI 兼容 API）和词典查询（通过有道词典 API）。
+## 安装与升级
 
-## 功能特性
+打开对应版本的 `fanyifanyi_<版本>_aarch64.dmg`，将 `fanyifanyi.app` 拖入「应用程序」。首次使用无需配置 AI 密钥，默认使用 Google 翻译。可在设置中改为 Microsoft 或配置兼容 Chat Completions 的 AI 模型。
 
-- **AI 翻译**: 支持多个 AI 模型的专业中英互译
-- **词典查询**: 有道词典集成，提供详细的单词释义、短语、同义词等
-- **多模型支持**: 灵活配置和切换不同的 AI 服务提供商
-- **失败恢复**: 文本和截图翻译失败后可直接重试，或选择其他引擎重译；本次选择不会修改默认引擎
-- **截图阅读浮层**: 译文优先保留选区大小，内容较多时自动扩展并支持滚动；可切换选区原图对照，返回译文保留阅读位置
-- **截图快捷键（macOS）**: 应用运行时按 `Control + Option + T` 开始截图，可在设置中改绑或关闭
-- **复制后快捷翻译（macOS）**: 复制文字后按 `Control + Option + C` 就地查看译文，按 Esc 返回原应用；支持复制译文、停止及失败重试，快捷键可改绑或关闭
-- **划词翻译（macOS）**: 在 Chrome、Safari 普通网页中选中文字后按 `Control + Option + D` 就地翻译；需辅助功能权限，不改写剪贴板，快捷键可改绑或关闭
-- **本地历史与收藏**: 自动保存成功的文本译文及截图 OCR 文字与译文，支持搜索、复制、收藏和删除
-- **自动更新**: 内置自动更新功能，无需手动下载新版本
-- **跨平台**: 支持 macOS、Linux 和 Windows
+从旧版升级前按 ⌘Q 完全退出旧版。首次启动会读取旧版存储中的模型配置，保留模型 ID、已有密钥、历史、收藏和快捷键。迁移完成后使用新配置，不再重复导入。若读取失败，保留旧数据，退出旧版后重试。两版共用数据目录，请避免同时运行。
 
-普通翻译历史保留最近 30 天、最多 500 条，收藏不参与自动清理。可在设置中关闭自动保存或清空普通历史；关闭保存不会删除已有记录，清空普通历史会保留收藏。历史以未加密文件保存在本机，不保存截图图片。
+当前本地包使用 ad-hoc 代码签名，未经 Apple 公证。更新包另有独立的签名验证流程，见[打包与发布](scripts/README.md)。
 
-截图原图仅作为临时文件供浮层对照，关闭浮层或应用时释放，历史记录仍只保存文字。
+## 使用
 
-复制后快捷翻译仅在按下快捷键时读取剪贴板纯文本，不持续监听复制操作。使用当前默认引擎进行中英互译；成功结果按文本翻译保存到本地历史，遵守历史保存开关。重复触发相同文字会聚焦现有浮窗，复制新文字后再次触发会替换内容。应用退出后快捷键停止生效。
+| 操作 | 默认快捷键 | 行为 |
+| --- | --- | --- |
+| 主窗口查询 | ⌘Enter | 立即翻译或查词。也可在停止输入 500 毫秒后自动查询 |
+| 划词翻译 | ⌃⌥D | 读取其他应用中的选中文字，需要辅助功能权限 |
+| 复制后快捷翻译 | ⌃⌥C | 读取已复制的文字，显示快捷翻译浮窗 |
+| 截图翻译 | ⌃⌥T | 框选英文区域，按回车识别并翻译，需要屏幕录制权限 |
+| 设置 | ⌘, | 管理引擎、模型和全局快捷键，检查更新 |
+| 退出 | ⌘Q | 退出应用并注销快捷键。红色关闭按钮仅隐藏主窗口，点击菜单栏图标可重显 |
 
-划词翻译仅在快捷键触发时读取来源应用的选中文字，并沿用默认引擎、中英互译和历史保存设置。首次使用若缺少权限，浮窗提供辅助功能设置入口；授权后返回网页重新选中文字并触发。取词不会覆盖剪贴板，也不模拟复制；未选中文字或读取失败时明确提示，可改用现有复制翻译。图片和扫描 PDF 请使用截图翻译。在快捷翻译浮窗内再次按划词快捷键会保留当前结果。
+- 翻译与词典共用原文。输入区和结果区可分别复制。临时切换引擎只影响当前原文。
+- 按 Esc 关闭快捷翻译浮窗或取消截图。截图阅读浮层可切换原图与译文，返回译文时保留阅读位置。
+- 历史侧栏支持搜索、收藏、删除和关闭自动保存。普通记录最多保留 30 天、500 条。清空普通历史时保留收藏。
 
-截图翻译目前仅支持 macOS，使用本地 OCR 后将识别文字交给所选翻译引擎。快捷键在主窗口处于后台或最小化时也可使用，退出应用后停止生效。
+## 数据与联网
 
-## 快速开始
+翻译原文会发送给选中的引擎。截图在本机通过 Vision 识别，只有识别出的文字发给翻译服务。词典查询发送给有道，不写入翻译历史。划词失败时不会读取剪贴板。在线服务可能限流，遇到 HTTP 429 可稍后重试或临时切换引擎。
 
-### 开发环境要求
+数据保存在 `~/Library/Application Support/com.fanyifanyi.app/`。模型元数据与密钥分别存放在 `ai-config-v1.json` 和 `secrets.json`，新写入文件的权限为 `0600`。密钥文件是本地明文，请勿分享。启动正式应用包时会检查 GitHub Release，之后每 24 小时检查一次。手动选择「安装并重启」后才下载。
 
-- Node.js 20+
-- pnpm 8+
-- Rust (通过 [rustup](https://rustup.rs/) 安装)
+## 从源码构建
 
-### 安装依赖
+准备 Apple Silicon Mac、Xcode 命令行工具、Rust 1.94 或更高版本和 `aarch64-apple-darwin` 目标。使用 rustup 时可执行 `rustup target add aarch64-apple-darwin`。在仓库根目录运行以下命令。
 
-```bash
-pnpm install
+```sh
+cargo build --locked -p fanyifanyi
+./scripts/bundle-gpui.sh --debug
+./scripts/bundle-gpui.sh
 ```
 
-### 开发模式
+发布构建输出到 `target/aarch64-apple-darwin/release/bundle/`。调试包位于 `target/debug/bundle/`。开发时可用独立目录运行，隔离配置、历史和密钥，同时跳过旧数据导入和更新检查。
 
-```bash
-pnpm dev          # 启动 Vite 开发服务器 + Tauri 窗口
-pnpm tauri dev    # 或使用此命令启动开发模式
+```sh
+FANYIFANYI_DATA_DIR="$(mktemp -d)" cargo run --locked -p fanyifanyi
 ```
 
-### 构建
+独立目录仍会注册全局快捷键，翻译和查词仍会联网。检查与测试命令见[贡献指南](CONTRIBUTING.md)。
 
-```bash
-pnpm build        # TypeScript 编译 + Vite 构建
-pnpm tauri build  # 构建生产环境桌面应用
-```
+## 代码结构
 
-### 代码检查
+- `crates/core` 实现引擎、词典、历史和模型配置。
+- `crates/platform` 集中处理 macOS 窗口、菜单栏、取词、快捷键、截图、OCR、旧配置读取与应用替换。
+- `crates/app` 实现 GPUI 界面、交互、请求管理和更新流程。
 
-```bash
-npx eslint .      # 运行 ESLint (@antfu 配置)
-```
-
-## 发布流程
-
-本项目使用 GitHub Actions 实现完全自动化的构建和发布流程。
-
-### 一键发布（推荐）
-
-```bash
-./scripts/release.sh        # 自动递增 PATCH 版本（例如 0.1.36 -> 0.1.37）
-./scripts/release.sh 0.2.0  # 或指定版本
-```
-
-该脚本会自动：
-1. 更新所有文件中的版本号
-2. 从 git 提交历史生成 CHANGELOG
-3. 创建 git commit 和 tag
-4. 推送到远程仓库
-5. 触发 GitHub Actions 自动构建所有平台
-
-### GitHub Actions 自动化
-
-推送 tag 后，GitHub Actions 会自动：
-
-- ✅ 并行构建 macOS (aarch64 + x86_64)、Linux (x86_64)、Windows (x86_64)
-- ✅ 对所有更新包进行加密签名
-- ✅ 创建 GitHub Release 并上传所有安装包
-- ✅ 生成更新清单文件，支持应用内自动更新
-
-整个过程约 15-20 分钟，无需任何手动操作。
-
-### 查看发布进度
-
-- 构建进度: https://github.com/sunven/fanyifanyi/actions
-- 发布页面: https://github.com/sunven/fanyifanyi/releases
-
-## 贡献指南
-
-我们欢迎所有形式的贡献！
-
-### 提交规范
-
-本项目使用 [Conventional Commits](https://www.conventionalcommits.org/) 规范：
-
-```bash
-# 新功能
-git commit -m "feat(translate): add batch translation support"
-
-# Bug 修复
-git commit -m "fix(dict): resolve pronunciation display issue"
-
-# 文档更新
-git commit -m "docs: update installation guide"
-```
-
-详见 [CONTRIBUTING.md](./CONTRIBUTING.md)
-
-## 项目结构
-
-```
-fanyifanyi/
-├── src/                          # 前端代码
-│   ├── pages/                    # 页面组件（Home, Settings）
-│   ├── components/               # UI 组件
-│   │   ├── dictionary-display/  # 词典功能组件
-│   │   ├── translate-display/   # 翻译功能组件
-│   │   └── ui/                   # shadcn/ui 基础组件
-│   └── lib/                      # 核心工具库（AI 集成、配置管理）
-├── src-tauri/                    # Rust 后端代码
-│   ├── src/lib.rs                # Tauri 命令定义
-│   └── capabilities/             # 安全权限配置
-├── scripts/                      # 构建和发布脚本
-└── .github/workflows/            # GitHub Actions 配置
-```
-
-## 技术栈
-
-### 前端
-
-- **框架**: React 19 + TypeScript
-- **构建工具**: Vite
-- **样式**: Tailwind CSS v4 (OKLCH 色彩空间)
-- **UI 组件**: shadcn/ui (New York 风格)
-- **AI SDK**: OpenAI (支持兼容 API)
-
-### 后端
-
-- **框架**: Tauri v2
-- **语言**: Rust
-- **HTTP 客户端**: Tauri Plugin HTTP
-
-### 工具链
-
-- **包管理**: pnpm
-- **代码检查**: ESLint (@antfu/eslint-config)
-- **提交规范**: Conventional Commits
-- **变更日志**: git-cliff
-- **CI/CD**: GitHub Actions
-
-## 推荐开发环境
-
-- [VS Code](https://code.visualstudio.com/)
-- [Tauri 扩展](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode)
-- [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer)
-
-## 常见问题
-
-### 构建错误
-
-如遇到构建错误，请参考: https://github.com/tauri-apps/tauri/issues/7338#issuecomment-2933086418
-
-### 路径别名
-
-项目使用 `@/*` 作为 `./src/*` 的别名，始终使用别名导入：
-
-```typescript
-import { Button } from '@/components/ui/button'
-import { cn } from '@/lib/utils'
-```
-
-## 许可证
-
-[添加您的许可证信息]
-
-## 致谢
-
-- [Tauri](https://tauri.app/) - 跨平台桌面应用框架
-- [shadcn/ui](https://ui.shadcn.com/) - 精美的 React 组件库
-- [有道词典 API](https://dict.youdao.com/) - 词典数据提供
+另见[产品术语](GLOSSARY.md)、[迁移设计](docs/adr/0007-migrate-the-desktop-app-to-gpui.md)和[验收记录](docs/plans/2026-12-26-gpui-migration.md)。

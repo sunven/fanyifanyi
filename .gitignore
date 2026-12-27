@@ -24,7 +24,8 @@ dist-ssr
 *.sln
 *.sw?
 
-# Tauri updater signing keys (keep private keys secure!)
+# Private update signing keys
+.taur-env/
 .tauri/
 *.key
 !*.key.pub
@@ -38,3 +39,10 @@ dist-ssr
 !.codex/prompts/**
 .omx/
 .gstack/
+
+# Cargo workspace
+/target/
+
+# Local build caches from older checkouts
+/src-tauri/target/
+/src-tauri/gen/schemas/

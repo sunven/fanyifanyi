@@ -1,195 +1,28 @@
-# 构建和发布脚本
+# 打包与发布
 
-本目录包含用于构建、签名和发布 fanyifanyi 应用的脚本和文档。
+## 本地构建
 
-## 脚本列表
+在[构建环境](../README.md)中从仓库根目录运行 `./scripts/bundle-gpui.sh`。脚本构建 arm64 发布版，以 ad-hoc 方式签署并检查应用，生成 `fanyifanyi.app`、`fanyifanyi_<版本>_aarch64.dmg` 和 `fanyifanyi.app.tar.gz`。调试包使用 `cargo build --locked -p fanyifanyi` 后接 `./scripts/bundle-gpui.sh --debug`。
 
-### 版本管理
+## 准备版本
 
-- **`bump-version.sh`** - 自动更新所有文件中的版本号
+1. 在 `CHANGELOG.md` 顶部手写新条目，标题沿用 `## [版本号] - 日期` 格式。签名脚本将该条目的正文放入更新提示，没有条目时说明为空。
+2. 使用 `./scripts/bump-version.sh 0.1.48` 这样的命令同步 `Cargo.toml` 和 `Cargo.lock`，完成[回归检查](../CONTRIBUTING.md)并提交。版本号使用三段数字。
+3. 在干净的 master 分支执行 `./scripts/release.sh 0.1.48`，为已经准备好的版本打本地标签。指定更高版本时脚本先修改并提交两个 Cargo 文件。不带参数时自动递增补丁版本。脚本保留手写变更日志。
+4. 只有在确认推送时才会将 master 和标签一起推送至 origin。推送 `v*` 标签会触发[正式发布工作流](../.github/workflows/release.yml)。已有标签不能再次创建。
 
-  ```bash
-  ./scripts/bump-version.sh 0.2.0
-  ```
+## 签名和发布检查
 
-  此脚本会同步更新：
-  - `package.json`
-  - `src-tauri/tauri.conf.json`
-  - `src-tauri/Cargo.toml`
-  - `src-tauri/Cargo.lock`
+更新签名沿用旧客户端信任的 `assets/updater.pub` 和原有 CI Secrets。`TAURI_SIGNING_PRIVATE_KEY` 是 Base64 包装的 Minisign 私钥，`TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 是其口令。不要把私钥放入仓库或写进命令历史。轮换密钥之前需先处理已安装客户端对旧公钥的信任关系。
 
-### 签名设置
+工作流核对标签与 Cargo 版本，执行格式、测试和 Clippy 检查，然后打包。签名步骤需要 `minisign`、`jq` 和 macOS 系统工具。下列命令使用已在隔离环境中注入的签名凭据。不要用临时密钥签署正式产物。
 
-- **`setup-signing.sh`** - 生成 Tauri 更新签名密钥对
-
-  ```bash
-  ./scripts/setup-signing.sh
-  ```
-
-- **`update-pubkey.cjs`** - 自动将公钥更新到 tauri.conf.json
-  ```bash
-  node scripts/update-pubkey.cjs
-  ```
-
-### 构建和发布
-
-- **`build-release.sh`** - 构建跨平台发布版本并生成清单
-
-  ```bash
-  ./scripts/build-release.sh
-  ```
-
-- **`generate-manifest.js`** - 生成 Tauri 更新清单 JSON
-
-  ```bash
-  node scripts/generate-manifest.js
-
-  # 或指定自定义 URL
-  UPDATE_BASE_URL=https://your-server.com node scripts/generate-manifest.js
-  ```
-
-## 文档
-
-- **`SIGNING_SETUP.md`** - 签名密钥设置详细指南
-- **`RELEASE_GUIDE.md`** - 完整的发布流程文档
-
-## 快速开始
-
-### 首次设置（仅需一次）
-
-1. 生成签名密钥对：
-
-   ```bash
-   ./scripts/setup-signing.sh
-   ```
-
-2. 更新配置文件中的公钥：
-   ```bash
-   node scripts/update-pubkey.cjs
-   ```
-
-### 发布新版本
-
-1. 更新版本号：
-
-   ```bash
-   ./scripts/bump-version.sh 0.2.0
-   ```
-
-2. 更新 `CHANGELOG.md`
-
-3. 提交更改并创建标签：
-
-   ```bash
-   git add .
-   git commit -m "chore: bump version to 0.2.0"
-   git tag -a v0.2.0 -m "Release version 0.2.0"
-   ```
-
-4. 构建发布版本：
-
-   ```bash
-   ./scripts/build-release.sh
-   ```
-
-5. 生成更新清单：
-
-   ```bash
-   node scripts/generate-manifest.js
-   ```
-
-6. 上传构建产物和更新清单到服务器
-
-7. 测试自动更新功能
-
-## 环境变量
-
-- **`UPDATE_BASE_URL`** - 更新包的基础 URL（用于 generate-manifest.js）
-  - 默认值: `https://your-update-server.com/releases`
-  - 示例: `https://releases.example.com/fanyifanyi`
-
-## 输出文件
-
-### 构建产物
-
-- **macOS**: `src-tauri/target/release/bundle/macos/`
-  - `fanyifanyi.app.tar.gz` - 更新包
-  - `fanyifanyi.app.tar.gz.sig` - 签名文件
-  - `*.dmg` - 安装镜像
-
-- **Linux**: `src-tauri/target/release/bundle/`
-  - `appimage/*.AppImage` - 更新包
-  - `appimage/*.AppImage.sig` - 签名文件
-  - `deb/*.deb` - Debian 安装包
-
-- **Windows**: `src-tauri/target/release/bundle/`
-  - `msi/*.msi` - 更新包
-  - `msi/*.msi.sig` - 签名文件
-  - `nsis/*.exe` - NSIS 安装程序
-
-### 清单文件
-
-- **`update-manifest.json`** - Tauri 更新清单（上传到服务器）
-- **`update-manifest-{version}-report.json`** - 详细构建报告
-- **`build-manifest-{version}.txt`** - 构建产物清单
-
-## 注意事项
-
-### 安全
-
-- 🔒 私钥文件 (`.tauri/*.key`) 不应提交到版本控制
-- 🔑 妥善保管私钥密码
-- ✅ 公钥文件 (`.tauri/*.key.pub`) 应该提交到版本控制
-
-### 跨平台
-
-- 每个平台需要在对应的操作系统上构建
-- 可以使用 CI/CD 服务（如 GitHub Actions）自动构建多平台版本
-
-### 版本管理
-
-- 遵循语义化版本规范 (Semantic Versioning)
-- 确保 `package.json`、`tauri.conf.json` 和 `Cargo.toml` 中的版本号一致
-
-## 故障排除
-
-### 脚本权限错误
-
-```bash
-chmod +x scripts/*.sh
+```sh
+export BUNDLE_DIR="$PWD/target/aarch64-apple-darwin/release/bundle"
+./scripts/sign-update.sh "$BUNDLE_DIR"
+cargo test --locked -p fanyifanyi -- --ignored --exact updater::tests::signed_release
 ```
 
-### 找不到 Tauri CLI
+签名脚本从压缩包读取版本，检查标签，签名并用公钥复核，生成 `fanyifanyi.app.tar.gz.sig` 和 `latest.json`。客户端测试检查 `darwin-aarch64` 的下载地址、版本、签名、临时安装与损坏包拒绝。通过后，工作流将 DMG、更新压缩包、签名和清单发布到同一个 GitHub Release。
 
-```bash
-pnpm install
-```
-
-### 签名失败
-
-检查私钥文件是否存在：
-
-```bash
-ls -la .tauri/
-```
-
-如果不存在，运行：
-
-```bash
-./scripts/setup-signing.sh
-```
-
-## 文档导航
-
-### 详细指南
-
-- **[SIGNING_SETUP.md](./SIGNING_SETUP.md)** - 签名密钥设置详细指南
-- **[RELEASE_GUIDE.md](./RELEASE_GUIDE.md)** - 完整的发布流程和版本管理规范
-- **[DEPLOYMENT_GUIDE.md](./DEPLOYMENT_GUIDE.md)** - 更新服务器部署配置指南
-
-### 官方文档
-
-- [Tauri 官方文档](https://v2.tauri.app/)
-- [Tauri Updater 插件](https://v2.tauri.app/plugin/updater/)
-- [Tauri 构建和分发](https://v2.tauri.app/distribute/)
-- [语义化版本规范](https://semver.org/)
+应用启动后检查最新 Release 中的 `latest.json`。下载完毕先验签，再检查应用标识、版本、可执行文件、arm64 架构和代码签名，随后在应用所在目录原子替换并重启。应用需要安装在可写位置，不能从只读 DMG 内更新。更新签名与 Apple Developer ID 签名、公证相互独立，当前流程未配置后两项。

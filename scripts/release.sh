@@ -1,118 +1,38 @@
 #!/bin/bash
-
-# 一键发布脚本
-# 用法:
-#   ./scripts/release.sh        # 自动递增 PATCH 版本
-#   ./scripts/release.sh 0.2.0  # 使用指定版本
-
-set -e
-
-VERSION=${1:-}
-SEMVER_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-
-if [ -z "$VERSION" ]; then
-  if ! command -v node &> /dev/null; then
-    echo "❌ 错误: 未找到 Node.js，无法从 package.json 读取当前版本"
-    exit 1
-  fi
-
-  if ! CURRENT_VERSION=$(node -p "require('./package.json').version" 2>/dev/null); then
-    echo "❌ 错误: 无法从 package.json 读取当前版本"
-    exit 1
-  fi
-
-  if ! [[ "$CURRENT_VERSION" =~ $SEMVER_PATTERN ]]; then
-    echo "❌ 错误: package.json 中的版本号格式不正确"
-    echo "自动递增要求稳定版本格式: MAJOR.MINOR.PATCH"
-    exit 1
-  fi
-
-  IFS='.' read -r MAJOR MINOR PATCH <<< "$CURRENT_VERSION"
-  VERSION="${MAJOR}.${MINOR}.$((10#$PATCH + 1))"
-
-  echo "📝 未指定版本号，自动递增: ${CURRENT_VERSION} -> ${VERSION}"
-  echo ""
-fi
-
-# 验证版本号格式
-if ! [[ "$VERSION" =~ $SEMVER_PATTERN ]]; then
-  echo "❌ 错误: 版本号格式不正确"
-  echo "必须符合语义化版本规范: MAJOR.MINOR.PATCH (例如: 0.2.0)"
+# 缺省递增补丁版本。指定当前版本时可直接为已准备的提交打标签。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ -n $(git status --porcelain) || $(git branch --show-current) != master ]]; then
+  echo "请在干净的 master 分支上准备发布。" >&2
   exit 1
 fi
-
-echo "🚀 开始发布流程 v${VERSION}"
-echo ""
-
-# 检查工作目录是否干净
-if ! git diff-index --quiet HEAD --; then
-  echo "❌ 错误: 工作目录有未提交的更改"
-  echo "请先提交或暂存所有更改"
-  git status --short
+current=$(cargo pkgid --locked -p fanyifanyi)
+current=${current##*@}
+IFS=. read -r major minor patch <<< "$current"
+version=${1:-$major.$minor.$((patch + 1))}
+if [[ $# -gt 1 || ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+  echo "用法: $0 [MAJOR.MINOR.PATCH]" >&2
   exit 1
 fi
-
-# 1. 更新版本号
-echo "📝 步骤 1/5: 更新版本号..."
-./scripts/bump-version.sh "$VERSION"
-
-# 2. 生成 CHANGELOG
-echo "📋 步骤 2/5: 生成 CHANGELOG..."
-if command -v git-cliff &> /dev/null; then
-  git-cliff --tag "v${VERSION}" -o CHANGELOG.md
-  echo "✅ CHANGELOG 已更新"
-else
-  echo "⚠️  未安装 git-cliff，跳过 CHANGELOG 生成"
-  echo "   安装命令: brew install git-cliff (macOS)"
-  echo "   或访问: https://github.com/orhun/git-cliff"
+if git rev-parse --verify --quiet "refs/tags/v$version" >/dev/null; then
+  echo "标签 v$version 已存在。" >&2
+  exit 1
 fi
-
-# 3. 提交更改
-echo "💾 步骤 3/5: 提交更改..."
-git add package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock CHANGELOG.md 2>/dev/null || true
-git commit -m "chore(release): prepare for v${VERSION}
-
-- Update version to ${VERSION}
-- Update CHANGELOG
-- Ready for release"
-
-# 4. 创建 Git tag
-echo "🏷️  步骤 4/5: 创建 Git tag..."
-git tag -a "v${VERSION}" -m "Release v${VERSION}
-
-发布版本 ${VERSION}
-
-详见 CHANGELOG.md"
-
-# 5. 推送到远程仓库
-echo "⬆️  步骤 5/5: 推送到远程仓库..."
-echo ""
-echo "准备推送到远程仓库，这将触发 GitHub Actions 自动构建和发布。"
-read -p "是否继续? (y/N) " -r
-
-if [[ $REPLY =~ ^[Yy]$ ]]; then
-  git push origin master
-  git push origin "v${VERSION}"
-
-  echo ""
-  echo "✅ 发布流程完成！"
-  echo ""
-  echo "📦 接下来："
-  echo "  1. GitHub Actions 将自动构建所有平台的安装包 (约 15-20 分钟)"
-  echo "  2. 构建完成后会自动创建 GitHub Release"
-  echo "  3. 查看构建进度:"
-  echo "     https://github.com/sunven/fanyifanyi/actions"
-  echo "  4. 发布完成后访问:"
-  echo "     https://github.com/sunven/fanyifanyi/releases/tag/v${VERSION}"
-  echo ""
+if [[ "$version" != "$current" ]]; then
+  IFS=. read -r a b c <<< "$version"
+  if (( a < major || (a == major && b < minor) || (a == major && b == minor && c < patch) )); then
+    echo "新版本须高于 ${current}。" >&2
+    exit 1
+  fi
+  ./scripts/bump-version.sh "$version"
+  git add Cargo.toml Cargo.lock
+  git commit -m "Prepare v$version so existing clients can detect the update" \
+    -m "Constraint: The workspace and update manifest must use the same version.
+Tested: cargo pkgid --locked -p fanyifanyi"
+fi
+git tag -a "v$version" -m "Release v$version"
+if read -r -p "推送 master 和 v${version}，触发正式发布？(y/N) " reply && [[ $reply =~ ^[Yy]$ ]]; then
+  git push --atomic origin master "refs/tags/v$version"
 else
-  echo ""
-  echo "⚠️  已取消推送"
-  echo "如需推送，请手动执行:"
-  echo "  git push origin master"
-  echo "  git push origin v${VERSION}"
-  echo ""
-  echo "或撤销本地提交:"
-  echo "  git reset --hard HEAD~1"
-  echo "  git tag -d v${VERSION}"
+  echo "已创建本地标签，未推送。"
 fi

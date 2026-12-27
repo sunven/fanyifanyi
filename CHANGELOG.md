@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.48] - 未发布
+
+- Apple Silicon Mac 桌面版改用 GPUI，新增可调整大小的双栏、历史侧栏和独立设置窗口。
+- 翻译和查词按需请求，支持临时切换引擎。关闭主窗口后仍可通过菜单栏和快捷键使用翻译。
+- 首次启动自动导入旧版模型配置，保留历史、收藏和快捷键。升级前请退出旧版。
+
 ## [0.1.45] - 2026-10-30
 
 ### Features
