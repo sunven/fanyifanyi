@@ -1797,7 +1797,7 @@ dependencies = [
 
 [[package]]
 name = "fanyi-core"
-version = "0.1.48"
+version = "0.1.49"
 dependencies = [
  "log",
  "md5",
@@ -1810,7 +1810,7 @@ dependencies = [
 
 [[package]]
 name = "fanyi-platform"
-version = "0.1.48"
+version = "0.1.49"
 dependencies = [
  "global-hotkey",
  "image",
@@ -1826,7 +1826,7 @@ dependencies = [
 
 [[package]]
 name = "fanyifanyi"
-version = "0.1.48"
+version = "0.1.49"
 dependencies = [
  "base64 0.22.1",
  "fanyi-core",
