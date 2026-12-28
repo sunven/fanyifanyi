@@ -2,9 +2,13 @@ use super::*;
 use fanyi_platform::{hotkeys::Action, popup_position, selection};
 use gpui_component::Sizable;
 
+const WIDTH: f32 = 460.;
+// Outer padding, border and the editor’s right margin.
+const READING_WIDTH: Pixels = px(WIDTH - 32. - 2. - 10.);
+
 pub(super) struct Popup {
     origin: Option<i32>,
-    expanded: bool,
+    source_rows: Option<usize>,
     max_height: f64,
     _activation: Subscription,
 }
@@ -100,9 +104,13 @@ pub(super) fn listen(
             }
             // GPUI only accepts a new window origin when opening the window.
             close(&services, cx);
-            let width = 460.;
-            let height = popup_height(text.as_deref().unwrap_or_default(), None);
-            let (x, y, max_height) = popup_position(width, height + 108.);
+            let width = f64::from(WIDTH);
+            let Ok(height) = cx.update(|cx| {
+                popup_height(result_rows(text.as_deref().unwrap_or_default(), cx), None)
+            }) else {
+                return;
+            };
+            let (x, y, max_height) = popup_position(width, height + source_height(4) + 8.);
             let bounds = Bounds::new(
                 point(px(x as f32), px(y as f32)),
                 size(px(width as f32), px(height.min(max_height) as f32)),
@@ -120,7 +128,7 @@ pub(super) fn listen(
                     let mut desk = Desk::new(services.clone(), window, cx);
                     desk.popup = Some(Popup {
                         origin,
-                        expanded: false,
+                        source_rows: None,
                         max_height,
                         _activation: cx.observe_window_activation(window, |desk, window, _| {
                             if !window.is_window_active() {
@@ -141,19 +149,17 @@ pub(super) fn listen(
     .detach();
 }
 
-fn rows(text: &str) -> usize {
-    text.lines()
-        .map(|line| line.chars().count().div_ceil(28).max(1))
-        .sum()
+fn result_rows(text: &str, cx: &App) -> usize {
+    ui::wrapped_rows(text, READING_WIDTH, px(16.), 13, cx)
 }
 
-fn source_height(source: &str) -> f64 {
-    20. + rows(source).clamp(1, 4) as f64 * 20.
+fn source_height(rows: usize) -> f64 {
+    16. + rows.clamp(1, 4) as f64 * 20.
 }
 
-fn popup_height(text: &str, source: Option<&str>) -> f64 {
-    let content = rows(text).clamp(2, 13) as f64 * 24.;
-    116. + content + source.map_or(0., |s| source_height(s) + 8.)
+fn popup_height(rows: usize, source_rows: Option<usize>) -> f64 {
+    let content = rows.clamp(2, 13) as f64 * 24.;
+    108. + content + source_rows.map_or(0., |rows| source_height(rows) + 8.)
 }
 
 impl Desk {
@@ -189,7 +195,8 @@ impl Desk {
     }
 
     pub(super) fn render_popup(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let expanded = self.popup.as_ref().unwrap().expanded;
+        let source_rows = self.popup.as_ref().unwrap().source_rows;
+        let expanded = source_rows.is_some();
         let has_source = !self.requests.source.is_empty();
         let error = self
             .error
@@ -199,8 +206,11 @@ impl Desk {
             .size_full()
             .flex()
             .flex_col()
-            .p_3()
+            .px_4()
+            .py_3()
             .gap_2()
+            .border_1()
+            .border_color(cx.theme().border)
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .capture_key_down(cx.listener(|desk, event: &KeyDownEvent, window, cx| {
@@ -218,7 +228,8 @@ impl Desk {
                         div()
                             .flex_1()
                             .text_sm()
-                            .text_color(cx.theme().muted_foreground)
+                            .font_medium()
+                            .text_color(cx.theme().secondary_foreground)
                             .child(if self.requests.active.is_some() {
                                 "翻译中…"
                             } else if self.stopped {
@@ -232,6 +243,11 @@ impl Desk {
                             Button::new("source")
                                 .small()
                                 .ghost()
+                                .icon(if expanded {
+                                    IconName::ChevronUp
+                                } else {
+                                    IconName::ChevronDown
+                                })
                                 .label(if expanded {
                                     "收起原文"
                                 } else {
@@ -239,27 +255,38 @@ impl Desk {
                                 })
                                 .on_click(cx.listener(|desk, _, window, cx| {
                                     let popup = desk.popup.as_mut().unwrap();
-                                    popup.expanded = !popup.expanded;
-                                    desk.resize_popup(window);
+                                    popup.source_rows = popup.source_rows.is_none().then(|| {
+                                        ui::wrapped_rows(
+                                            &desk.requests.source,
+                                            READING_WIDTH - px(24.),
+                                            px(14.),
+                                            4,
+                                            cx,
+                                        )
+                                    });
+                                    desk.resize_popup(window, cx);
                                     cx.notify();
                                 })),
                         )
                     })
                     .child(
-                        Button::new("close")
-                            .small()
-                            .ghost()
-                            .label("关闭 Esc")
+                        ui::close_button(cx)
                             .on_click(cx.listener(|desk, _, window, _| desk.dismiss(window))),
                     ),
             )
-            .when(expanded, |panel| {
+            .when_some(source_rows, |panel, rows| {
                 panel.child(
                     div()
-                        .h(px(source_height(&self.requests.source) as f32))
+                        .bg(cx.theme().sidebar)
+                        .rounded(px(8.))
+                        .h(px(source_height(rows) as f32))
                         .child(
                             Input::new(&self.input)
                                 .h_full()
+                                .px_3()
+                                .py_2()
+                                .text_sm()
+                                .line_height(px(20.))
                                 .disabled(true)
                                 .appearance(false),
                         ),
@@ -296,6 +323,9 @@ impl Desk {
                 div().flex_1().min_h_0().child(
                     Input::new(&self.output)
                         .h_full()
+                        .p_0()
+                        .text_base()
+                        .line_height(px(24.))
                         .disabled(true)
                         .appearance(false),
                 ),
@@ -306,7 +336,10 @@ impl Desk {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .children(self.provider_buttons(cx))
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .child(self.providers(cx))
                         .child(div().flex_1())
                         .when_some(
                             self.requests.active.as_ref().map(|request| request.id),
@@ -321,31 +354,38 @@ impl Desk {
                             },
                         )
                         .when(self.error.is_some() || self.stopped, |bar| {
-                            bar.child(Button::new("retry").small().label("重试").on_click(
+                            bar.child(ui::primary("retry", "重试", cx).small().on_click(
                                 cx.listener(|desk, _, window, cx| desk.start(window, cx)),
                             ))
                         })
                         .when(self.requests.result().is_some(), |bar| {
-                            bar.child(Button::new("copy").small().label("复制").on_click(
-                                cx.listener(|desk, _, _, cx| {
-                                    if let Some(text) = desk.requests.result() {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            text.into(),
-                                        ));
-                                    }
-                                }),
-                            ))
+                            bar.child(
+                                ui::primary("copy", "复制译文", cx)
+                                    .small()
+                                    .h_7()
+                                    .icon(
+                                        gpui_component::Icon::new(IconName::Copy)
+                                            .text_color(cx.theme().primary_foreground),
+                                    )
+                                    .on_click(cx.listener(|desk, _, _, cx| {
+                                        if let Some(text) = desk.requests.result() {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                text.into(),
+                                            ));
+                                        }
+                                    })),
+                            )
                         }),
                 )
             })
     }
 
-    pub(super) fn resize_popup(&self, window: &mut Window) {
+    pub(super) fn resize_popup(&self, window: &mut Window, cx: &App) {
         if let Some(popup) = &self.popup {
             let value = self.requests.result().unwrap_or(&self.requests.source);
-            let height = popup_height(value, popup.expanded.then_some(&self.requests.source))
-                .min(popup.max_height);
-            window.resize(size(px(460.), px(height as f32)));
+            let height =
+                popup_height(result_rows(value, cx), popup.source_rows).min(popup.max_height);
+            window.resize(size(px(WIDTH), px(height as f32)));
         }
     }
 }
@@ -381,8 +421,14 @@ mod tests {
 
     #[test]
     fn expanding_a_short_source_keeps_the_result_nearby() {
-        let collapsed = popup_height("你好", None);
-        assert!(popup_height("你好", Some("hello")) <= collapsed + 52.);
+        let collapsed = popup_height(1, None);
+        assert!(popup_height(1, Some(1)) <= collapsed + 52.);
+    }
+
+    #[test]
+    fn popup_caps_source_and_result_independently_for_scrolling() {
+        assert_eq!(popup_height(1, Some(1)), popup_height(2, None) + 44.);
+        assert_eq!(popup_height(99, Some(50)), popup_height(13, Some(4)));
     }
 
     #[tokio::test]

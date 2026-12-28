@@ -1,9 +1,10 @@
+use crate::ui;
 use std::{ops::Range, sync::Arc};
 
 use fanyi_core::{HistoryEntry, HistoryKind, HistorySnapshot, HistoryStore, now_millis};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme, Disableable, Sizable,
+    ActiveTheme, Disableable, Icon, IconName, Sizable, StyledExt,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -100,6 +101,7 @@ impl Sidebar {
     fn row(&self, entry: &HistoryEntry, cx: &Context<Self>) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
         let hover = cx.theme().muted;
+        let accent = cx.theme().primary;
         let selected = self.selected.as_ref() == Some(&entry.id);
         let id = entry.id.clone();
         let favorite = entry.favorite;
@@ -124,7 +126,11 @@ impl Sidebar {
             .small()
             .ghost()
             .disabled(self.busy)
-            .label(if favorite { "取消收藏" } else { "收藏" })
+            .icon(IconName::Star)
+            .when(favorite, |button| {
+                button.bg(accent.opacity(0.12)).text_color(accent)
+            })
+            .tooltip(if favorite { "取消收藏" } else { "收藏" })
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 let id = star_id.clone();
@@ -138,6 +144,7 @@ impl Sidebar {
             .small()
             .ghost()
             .disabled(self.busy)
+            .compact()
             .label("删除")
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
@@ -155,13 +162,13 @@ impl Sidebar {
             .id(SharedString::from(entry.id.clone()))
             .w_full()
             .h(px(104.))
-            .px_2()
-            .py_1()
+            .px_4()
+            .gap_1()
             .justify_center()
             .border_b_1()
             .border_color(cx.theme().border)
-            .when(selected, |row| row.bg(hover))
-            .hover(move |row| row.bg(hover))
+            .when(selected, |row| row.bg(accent.opacity(0.10)))
+            .when(!selected, |row| row.hover(move |row| row.bg(hover)))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(entry) = this
@@ -178,22 +185,37 @@ impl Sidebar {
                 div()
                     .text_xs()
                     .text_color(muted)
+                    .font(ui::numeric_font(cx))
                     .child(fanyi_platform::local_timestamp(entry.completed_at)),
             )
-            .child(div().truncate().child(preview(&entry.source_text)))
             .child(
                 div()
                     .truncate()
-                    .text_color(muted)
+                    .line_height(px(20.))
+                    .font_medium()
+                    .child(preview(&entry.source_text)),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .line_height(px(20.))
+                    .text_color(cx.theme().secondary_foreground)
                     .child(preview(&entry.translated_text)),
             )
-            .child(h_flex().w_full().child(info).child(star).child(delete))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(info)
+                    .child(star)
+                    .child(delete),
+            )
     }
 
     fn footer(&self, snapshot: &HistorySnapshot, cx: &Context<Self>) -> impl IntoElement + use<> {
         let footer = v_flex()
-            .gap_1()
-            .p_2()
+            .gap_2()
+            .p_3()
             .border_t_1()
             .border_color(cx.theme().border);
         if self.confirm_clear {
@@ -208,11 +230,15 @@ impl Sidebar {
             let confirm = Button::new("confirm-clear")
                 .small()
                 .danger()
-                .label("确认清空")
+                .child(
+                    div()
+                        .text_color(cx.theme().danger_foreground)
+                        .child("确认清空"),
+                )
                 .disabled(self.busy)
                 .on_click(cx.listener(|this, _, _, cx| this.run(HistoryStore::clear, cx)));
             return footer
-                .child("清空所有未收藏的记录？收藏会保留，此操作无法撤销。")
+                .child("清空未收藏的记录？收藏会保留，清空后无法恢复。")
                 .child(h_flex().justify_between().child(cancel).child(confirm));
         }
         let toggle = Switch::new("save-history")
@@ -226,7 +252,7 @@ impl Sidebar {
         let clear = Button::new("clear-history")
             .small()
             .ghost()
-            .label("清空普通历史")
+            .label("清空未收藏")
             .disabled(self.busy || !snapshot.entries.iter().any(|entry| !entry.favorite))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.confirm_clear = true;
@@ -238,7 +264,7 @@ impl Sidebar {
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("保留 30 天，最多 500 条，收藏长期保留"),
+                    .child("保留 30 天，最多 500 条，收藏不清理"),
             )
     }
 }
@@ -266,7 +292,7 @@ impl Render for Sidebar {
                 "暂无翻译历史"
             };
             div()
-                .p_3()
+                .pt_8()
                 .text_center()
                 .text_color(cx.theme().muted_foreground)
                 .child(empty)
@@ -286,18 +312,17 @@ impl Render for Sidebar {
             .into_any_element()
         };
         let filters = [(false, "全部"), (true, "收藏")].map(|(favorites, label)| {
-            Button::new(label)
-                .small()
-                .label(label)
-                .when(self.favorites == favorites, |button| button.primary())
+            ui::segment(label, label, self.favorites == favorites, cx)
+                .flex_1()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.favorites = favorites;
                     cx.notify();
                 }))
         });
         v_flex()
-            .w(px(255.))
-            .when(window.viewport_size().width < px(620.), |panel| {
+            .w(ui::SIDEBAR_WIDTH)
+            .bg(cx.theme().sidebar)
+            .when(window.viewport_size().width < ui::TWO_PANES, |panel| {
                 panel.w_full()
             })
             .flex_shrink_0()
@@ -307,10 +332,18 @@ impl Render for Sidebar {
             .border_color(cx.theme().border)
             .child(
                 v_flex()
-                    .p_2()
+                    .p_3()
                     .gap_2()
-                    .child(Input::new(&self.search).cleanable(true))
-                    .child(h_flex().gap_1().children(filters)),
+                    .child(
+                        Input::new(&self.search)
+                            .prefix(
+                                Icon::new(IconName::Search)
+                                    .size_4()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .cleanable(true),
+                    )
+                    .child(ui::segments(cx).children(filters)),
             )
             .when_some(self.error.as_ref(), |panel, error| {
                 let retry = Button::new("retry-history")

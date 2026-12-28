@@ -1,9 +1,11 @@
 use super::updater::{self, Update};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme, Sizable,
+    ActiveTheme, Sizable, StyledExt,
     button::{Button, ButtonVariants},
-    h_flex, v_flex,
+    h_flex,
+    progress::Progress,
+    v_flex,
 };
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::runtime::Runtime;
@@ -157,23 +159,34 @@ impl Render for Updates {
         };
         let busy = matches!(self.status, Status::Checking | Status::Downloading(_));
         let retry = matches!(self.status, Status::Failed(_, Some(_)));
+        let progress = match self.status {
+            Status::Downloading(progress) => progress,
+            _ => None,
+        };
         v_flex()
             .gap_2()
-            .pt_3()
+            .mt_2()
+            .pt_4()
             .border_t_1()
             .border_color(cx.theme().border)
             .child(
                 h_flex()
                     .gap_2()
+                    .min_h(px(28.))
+                    .child(div().text_base().font_medium().child("软件更新"))
                     .child(
                         div()
                             .flex_1()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
                             .child(concat!("当前版本 ", env!("CARGO_PKG_VERSION"))),
                     )
                     .when(self.available().is_some(), |bar| {
                         bar.child(
                             Button::new("ignore")
                                 .small()
+                                .h_7()
+                                .compact()
                                 .ghost()
                                 .label("忽略此版本")
                                 .on_click(cx.listener(|this, _, _, cx| this.ignore(cx))),
@@ -181,33 +194,45 @@ impl Render for Updates {
                     })
                     .when(self.available().is_some() || retry, |bar| {
                         bar.child(
-                            Button::new("install")
-                                .primary()
-                                .small()
-                                .label(if retry {
+                            crate::ui::primary(
+                                "install",
+                                if retry {
                                     "重试安装并重启"
                                 } else {
                                     "安装并重启"
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| this.install(cx))),
+                                },
+                                cx,
+                            )
+                            .small()
+                            .h_7()
+                            .on_click(cx.listener(|this, _, _, cx| this.install(cx))),
                         )
                     })
                     .when(!busy && self.available().is_none(), |bar| {
                         bar.child(
                             Button::new("check")
                                 .small()
+                                .h_7()
                                 .label("检查更新")
                                 .on_click(cx.listener(|this, _, _, cx| this.check(true, cx))),
                         )
                     }),
             )
             .when_some(notes, |body, notes| {
-                body.child(div().text_sm().child(notes))
+                body.child(div().text_sm().line_height(px(20.)).child(notes))
+            })
+            .when_some(progress, |body, percent| {
+                body.child(
+                    Progress::new()
+                        .value(f32::from(percent))
+                        .h_1()
+                        .bg(cx.theme().primary),
+                )
             })
             .when_some(status, |body, status| {
                 body.child(
                     div()
-                        .text_xs()
+                        .text_sm()
                         .text_color(if matches!(self.status, Status::Failed(..)) {
                             cx.theme().danger
                         } else {

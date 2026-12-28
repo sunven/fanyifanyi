@@ -1,9 +1,9 @@
-use super::{AbortRequest, HistoryKind, Services, engine_label, history_engine, screenshot};
+use super::{AbortRequest, HistoryKind, Services, engine_label, history_engine, screenshot, ui};
 use fanyi_core::{Config, HistoryProvider, Model};
 use fanyi_platform::{Capture, ScreenRect};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    Root, Sizable,
+    ActiveTheme, Root, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
     menu::{DropdownMenu, PopupMenuItem},
@@ -11,6 +11,30 @@ use gpui_component::{
 use std::sync::Arc;
 
 const MIN: Pixels = px(8.);
+const TOOLBAR_HEIGHT: Pixels = px(44.);
+
+// Anchor the right edge so the bar stays aligned as the available actions change.
+fn toolbar_origin(rect: Bounds<Pixels>, frame: Point<Pixels>) -> Point<Pixels> {
+    let gap = px(8.);
+    let below = rect.bottom() + gap;
+    let y = if below + TOOLBAR_HEIGHT + gap <= frame.y {
+        below
+    } else {
+        (rect.top() - gap - TOOLBAR_HEIGHT).max(gap)
+    };
+    point(rect.right().min(frame.x - gap), y)
+}
+
+fn surface(cx: &App) -> Div {
+    h_flex()
+        .gap_2()
+        .rounded(px(12.))
+        .bg(cx.theme().background)
+        .border_1()
+        .border_color(cx.theme().border)
+        .text_color(cx.theme().foreground)
+        .text_sm()
+}
 
 type Target = (HistoryProvider, Option<Model>);
 
@@ -296,7 +320,7 @@ impl Region {
 
     fn failed(&mut self, error: String, cx: &mut Context<Self>) {
         self.running = None;
-        self.status = Some(format!("{error} · 可重新框选或按回车重试"));
+        self.status = Some(format!("{error} · 重新框选或按回车重试"));
         cx.notify();
     }
 
@@ -309,29 +333,18 @@ impl Region {
 
     fn toolbar(&self, rect: Bounds<Pixels>, cx: &Context<Self>) -> impl IntoElement + use<> {
         let can_retry = self.retry.is_some() && self.running.is_none();
-        let width = if can_retry { px(318.) } else { px(186.) };
-        let x = (rect.right() - width)
-            .min(self.frame.x - width - px(8.))
-            .max(px(8.));
-        let y = if rect.bottom() + px(56.) <= self.frame.y {
-            rect.bottom() + px(8.)
-        } else {
-            (rect.top() - px(48.)).max(px(8.))
-        };
-        h_flex()
-            .absolute()
-            .left(x)
-            .top(y)
-            .p_2()
-            .gap_2()
-            .rounded_md()
+        let bar = surface(cx)
+            .h(TOOLBAR_HEIGHT)
+            .px_2()
             .cursor(CursorStyle::Arrow)
-            .bg(rgba(0x141414ef))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 Button::new("cancel")
                     .small()
-                    .label("取消 Esc")
+                    .h_7()
+                    .ghost()
+                    .label("取消")
+                    .child(ui::keycap("Esc", cx))
                     .on_click(|_, window, _| window.remove_window()),
             )
             .when(can_retry, |bar| {
@@ -341,6 +354,7 @@ impl Region {
                 bar.child(
                     Button::new("retry-engine")
                         .small()
+                        .h_7()
                         .label("换引擎重试")
                         .dropdown_caret(true)
                         .dropdown_menu_with_anchor(Corner::BottomRight, move |mut menu, _, cx| {
@@ -369,17 +383,18 @@ impl Region {
             })
             .when(self.running.is_none(), |bar| {
                 bar.child(
-                    Button::new("translate")
+                    ui::primary("translate", if can_retry { "重试" } else { "翻译" }, cx)
                         .small()
-                        .primary()
-                        .label(if can_retry {
-                            "重试 ↵"
-                        } else {
-                            "翻译 ↵"
-                        })
+                        .h_7()
+                        .child(ui::primary_keycap("↩", cx))
                         .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
                 )
-            })
+            });
+        anchored()
+            .anchor(Corner::TopRight)
+            .position(toolbar_origin(rect, self.frame))
+            .snap_to_window_with_margin(px(8.))
+            .child(bar)
     }
 }
 
@@ -398,7 +413,7 @@ impl Render for Region {
                 .top(y)
                 .w(w)
                 .h(h)
-                .bg(rgba(0x00000070))
+                .bg(rgba(0x10181870))
         };
         div()
             .size_full()
@@ -476,17 +491,24 @@ impl Render for Region {
                 )
             })
             .when_some(self.status.clone(), |panel, status| {
+                let bar_above_center = toolbar_origin(rect, frame).y < frame.y / 2.;
                 panel.child(
-                    div()
+                    surface(cx)
                         .absolute()
-                        .top_8()
+                        .map(|hint| {
+                            if bar_above_center {
+                                hint.bottom_8()
+                            } else {
+                                hint.top_8()
+                            }
+                        })
                         .left_8()
                         .max_w(frame.x - px(64.))
-                        .p_2()
-                        .rounded_md()
-                        .bg(rgba(0x141414ef))
-                        .text_color(white())
-                        .text_sm()
+                        .px_3()
+                        .py_2()
+                        .when(self.running.is_none(), |hint| {
+                            hint.text_color(cx.theme().danger)
+                        })
                         .child(status),
                 )
             })
@@ -495,17 +517,15 @@ impl Render for Region {
                     panel.child(self.toolbar(rect, cx))
                 } else {
                     panel.child(
-                        div()
+                        surface(cx)
                             .absolute()
                             .top_8()
                             .left_8()
                             .px_3()
                             .py_2()
-                            .rounded_md()
-                            .bg(rgba(0x141414dd))
-                            .text_color(white())
-                            .text_sm()
-                            .child("拖动框选英文区域，按 Esc 取消"),
+                            .child("拖动框选英文区域")
+                            .child(ui::keycap("Esc", cx))
+                            .child("取消"),
                     )
                 }
             })
@@ -519,6 +539,17 @@ mod tests {
 
     fn p(x: f32, y: f32) -> Point<Pixels> {
         point(px(x), px(y))
+    }
+
+    #[test]
+    fn toolbar_follows_the_selection_and_flips_near_the_bottom_edge() {
+        let frame = p(800., 600.);
+        let top = Bounds::from_corners(p(0., 0.), p(20., 12.));
+        let bottom = Bounds::from_corners(p(700., 540.), frame);
+        let full = Bounds::from_corners(p(0., 0.), frame);
+        assert_eq!(super::toolbar_origin(top, frame), p(20., 20.));
+        assert_eq!(super::toolbar_origin(bottom, frame), p(792., 488.));
+        assert_eq!(super::toolbar_origin(full, frame), p(792., 8.));
     }
 
     #[test]

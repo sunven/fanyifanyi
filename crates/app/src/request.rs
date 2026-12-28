@@ -79,12 +79,15 @@ impl Requests {
         }
     }
 
+    pub fn can_begin(&self, composing: bool) -> bool {
+        !composing
+            && self.active.is_none()
+            && self.result().is_none()
+            && !self.source.trim().is_empty()
+    }
+
     pub fn begin(&mut self, composing: bool, default: HistoryProvider) -> Option<Request> {
-        if composing
-            || self.active.is_some()
-            || self.result().is_some()
-            || self.source.trim().is_empty()
-        {
+        if !self.can_begin(composing) {
             return None;
         }
         self.next_id += 1;
@@ -140,6 +143,25 @@ mod tests {
         state.edit("two".into());
         state.begin(false, HistoryProvider::Ai).unwrap();
         assert_eq!(state.model(&config).unwrap().id, "default-1");
+    }
+
+    #[test]
+    fn submit_is_available_only_for_committed_input_without_a_pending_or_cached_result() {
+        let mut state = Requests::default();
+        state.edit("   ".into());
+        assert!(!state.can_begin(false));
+        state.edit("word".into());
+        assert!(!state.can_begin(true));
+        assert!(state.can_begin(false));
+        let request = state.begin(false, HistoryProvider::Google).unwrap();
+        assert!(!state.can_begin(false));
+        state.finish(&request, None);
+        assert!(state.can_begin(false));
+        let request = state.begin(false, HistoryProvider::Google).unwrap();
+        state.finish(&request, Some("单词".into()));
+        assert!(!state.can_begin(false));
+        state.mode = Mode::Dictionary;
+        assert!(state.can_begin(false));
     }
 
     #[test]

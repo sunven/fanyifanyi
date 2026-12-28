@@ -1,6 +1,12 @@
 use super::*;
 use fanyi_platform::{Capture, ScreenRect};
-use gpui_component::{Sizable, h_flex, v_flex};
+use gpui_component::{h_flex, v_flex};
+
+const HEADER_HEIGHT: Pixels = px(44.);
+const BODY_X: Pixels = px(16.);
+const BODY_Y: Pixels = px(12.);
+const FONT_SIZE: Pixels = px(16.);
+const LINE_HEIGHT: Pixels = px(24.);
 
 #[derive(Clone, Copy, Default)]
 pub(super) enum Session {
@@ -77,20 +83,11 @@ pub(super) fn open(
     cx: &mut App,
 ) -> Result<(), String> {
     let bounds = if let Some(crop) = &original {
-        let mut wrapper = cx
-            .text_system()
-            .line_wrapper(font(cx.theme().font_family.clone()), px(14.));
         let rect = layout(crop.display.bounds, crop.display.work_area, |width| {
-            let width = px((width as f32 - 28.).max(1.));
-            let rows: usize = text
-                .split('\n')
-                .map(|line| {
-                    1 + wrapper
-                        .wrap_line(&[LineFragment::text(line)], width)
-                        .count()
-                })
-                .sum();
-            62. + 22. * rows as f64
+            // Match the outer border and GPUI Input's 10px right margin for wrapping.
+            let width = (px(width as f32) - BODY_X * 2. - px(12.)).max(px(1.));
+            let rows = ui::wrapped_rows(&text, width, FONT_SIZE, usize::MAX, cx);
+            (HEADER_HEIGHT + BODY_Y * 2. + px(2.) + LINE_HEIGHT * rows as f32).into()
         });
         Bounds::new(
             point(rect.x.into(), rect.y.into()),
@@ -157,40 +154,43 @@ impl Render for Reader {
             })
             .child(
                 h_flex()
-                    .p_1()
-                    .gap_1()
+                    .flex_shrink_0()
+                    .h(HEADER_HEIGHT)
+                    .px_2()
+                    .gap_2()
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .when(self.original.is_some(), |bar| {
-                        bar.children([(false, "译文"), (true, "原图")].map(|(image, label)| {
-                            let mut button = Button::new(label).small().label(label);
-                            if self.show_image == image {
-                                button = button.primary();
-                            }
-                            button.on_click(cx.listener(move |reader, _, window, cx| {
-                                reader.show_image = image;
-                                window.focus(&reader.focus);
-                                cx.notify();
-                            }))
-                        }))
+                        let tabs = [(false, "译文"), (true, "原图")].map(|(image, label)| {
+                            ui::segment(label, label, self.show_image == image, cx).on_click(
+                                cx.listener(move |reader, _, window, cx| {
+                                    reader.show_image = image;
+                                    window.focus(&reader.focus);
+                                    cx.notify();
+                                }),
+                            )
+                        });
+                        bar.child(ui::segments(cx).children(tabs))
                     })
-                    .when(self.original.is_none(), |bar| bar.child("截图失败"))
+                    .when(self.original.is_none(), |bar| {
+                        bar.child(
+                            div()
+                                .pl_2()
+                                .text_sm()
+                                .text_color(cx.theme().danger)
+                                .child("截图失败"),
+                        )
+                    })
                     .child(
                         div()
                             .flex_1()
-                            .h_6()
+                            .h_full()
                             .cursor_move()
                             .on_mouse_down(MouseButton::Left, |_, window, _| {
                                 window.start_window_move()
                             }),
                     )
-                    .child(
-                        Button::new("close")
-                            .ghost()
-                            .small()
-                            .label("关闭 Esc")
-                            .on_click(|_, window, _| window.remove_window()),
-                    ),
+                    .child(ui::close_button(cx).on_click(|_, window, _| window.remove_window())),
             )
             .child(
                 if let Some(crop) = self.original.as_ref().filter(|_| self.show_image) {
@@ -208,20 +208,24 @@ impl Render for Reader {
                                 .object_fit(ObjectFit::Fill)
                                 .with_fallback(|| {
                                     div()
-                                        .p_2()
-                                        .child("原图加载失败，可切回译文。")
+                                        .p_4()
+                                        .text_sm()
+                                        .child("原图加载失败，可切回译文")
                                         .into_any_element()
                                 }),
                         )
                         .into_any_element()
                 } else {
                     div()
-                        .p_2()
                         .flex_1()
                         .min_h_0()
                         .child(
                             Input::new(&self.result)
                                 .h_full()
+                                .px(BODY_X)
+                                .py(BODY_Y)
+                                .text_size(FONT_SIZE)
+                                .line_height(LINE_HEIGHT)
                                 .appearance(false)
                                 .disabled(true),
                         )

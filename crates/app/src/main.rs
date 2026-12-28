@@ -6,6 +6,7 @@ mod residency;
 mod screenshot;
 mod settings;
 mod startup;
+mod ui;
 mod updater;
 mod updates;
 
@@ -18,11 +19,13 @@ use fanyi_core::{
 use fanyi_platform::hotkeys::Hotkeys;
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme, Disableable, Root, Sizable, Theme,
+    ActiveTheme, Disableable, IconName, Root, Sizable, StyledExt,
     button::{Button, ButtonVariants},
+    h_flex,
     input::{Input, InputState},
     menu::{DropdownMenu, PopupMenuItem},
     resizable::{h_resizable, resizable_panel, v_resizable},
+    v_flex,
 };
 use request::{Mode, Requests};
 
@@ -117,6 +120,13 @@ impl Pane {
     }
 }
 
+fn source_hint(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Translation => "输入或粘贴中英文",
+        Mode::Dictionary => "输入英文单词",
+    }
+}
+
 struct Desk {
     input: Entity<InputState>,
     output: Entity<InputState>,
@@ -137,7 +147,7 @@ impl Desk {
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .multi_line(true)
-                .placeholder("输入或粘贴文字")
+                .placeholder(source_hint(Mode::Translation))
         });
         input.update(cx, |state, cx| state.focus(window, cx));
         let output = cx.new(|cx| InputState::new(window, cx).multi_line(true));
@@ -193,10 +203,11 @@ impl Desk {
                         entry.engine.model_id.clone(),
                     );
                     desk.input.update(cx, |input, cx| {
+                        input.set_placeholder(source_hint(Mode::Translation), window, cx);
                         input.set_value(entry.source_text.clone(), window, cx)
                     });
                     desk.refresh_output(window, cx);
-                    if window.viewport_size().width < px(620.) {
+                    if window.viewport_size().width < ui::TWO_PANES {
                         desk.sidebar = None;
                     }
                     cx.notify();
@@ -263,7 +274,7 @@ impl Desk {
     }
 
     fn refresh_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.resize_popup(window);
+        self.resize_popup(window, cx);
         let value = self.requests.result().unwrap_or_default().to_owned();
         self.output.update(cx, |output, cx| {
             if output.value().as_ref() != value.as_str() {
@@ -278,6 +289,9 @@ impl Desk {
         }
         self.cancel();
         self.requests.mode = mode;
+        self.input.update(cx, |input, cx| {
+            input.set_placeholder(source_hint(mode), window, cx)
+        });
         self.stopped = false;
         self.error = None;
         self.refresh_output(window, cx);
@@ -313,16 +327,20 @@ impl Desk {
             .unwrap_or_else(|| self.services.config.read(cx).translation_provider.clone())
     }
 
-    fn pane_header(&self, pane: Pane, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn pane(&self, pane: Pane, compact: bool, cx: &Context<Self>) -> Div {
         let (label, id) = match pane {
+            Pane::Source if self.requests.mode == Mode::Dictionary => ("单词", "copy-source"),
             Pane::Source => ("原文", "copy-source"),
-            Pane::Result if self.requests.mode == Mode::Dictionary => ("词典结果", "copy-result"),
+            Pane::Result if self.requests.mode == Mode::Dictionary => ("释义", "copy-result"),
             Pane::Result => ("译文", "copy-result"),
         };
         let copy = Button::new(id)
             .small()
             .ghost()
+            .compact()
+            .icon(IconName::Copy)
             .label("复制")
+            .tooltip(format!("复制{label}"))
             .disabled(pane.copy_text(&self.requests, self.composing).is_none())
             .on_click(cx.listener(move |desk, _, window, cx| {
                 desk.sync_input(window, cx);
@@ -330,67 +348,91 @@ impl Desk {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
                 }
             }));
-        gpui_component::h_flex()
-            .justify_between()
-            .text_sm()
-            .text_color(cx.theme().muted_foreground)
-            .child(label)
-            .child(copy)
+        let source = matches!(pane, Pane::Source);
+        let state = if source { &self.input } else { &self.output };
+        v_flex()
+            .size_full()
+            .p_5()
+            .gap_3()
+            .when(compact, |pane| pane.p_4().gap_2())
+            .when(!source, |pane| pane.bg(cx.theme().sidebar))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_medium()
+                            .text_color(cx.theme().secondary_foreground)
+                            .child(label),
+                    )
+                    .child(copy),
+            )
+            .child(
+                div().flex_1().min_h_0().child(
+                    Input::new(state)
+                        .h_full()
+                        .appearance(false)
+                        .p_0()
+                        .text_size(px(17.))
+                        .line_height(px(28.))
+                        .disabled(!source),
+                ),
+            )
     }
 
-    fn provider_buttons(&self, cx: &Context<Self>) -> Vec<AnyElement> {
-        [
-            HistoryProvider::Google,
-            HistoryProvider::Microsoft,
-            HistoryProvider::Ai,
-        ]
-        .into_iter()
-        .map(|provider| {
-            let selected = self.provider(cx) == provider;
-            let button = Button::new(engine_label(&provider))
-                .label(engine_label(&provider))
-                .when(selected, |button| button.primary())
-                .when(self.popup.is_some(), |button| button.small());
-            let config = self.services.config.read(cx);
-            if provider == HistoryProvider::Ai && config.models.len() > 1 {
-                let view = cx.weak_entity();
-                let config = self.services.config.clone();
-                let current = self.requests.model_id.clone();
-                return button
-                    .dropdown_caret(true)
-                    .dropdown_menu_with_anchor(Corner::BottomRight, move |mut menu, _, cx| {
-                        let config = config.read(cx);
-                        let id = current.as_ref().unwrap_or(&config.active_model_id);
-                        for model in &config.models {
-                            let view = view.clone();
-                            let model_id = model.id.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(model.name.clone())
-                                    .checked(selected && *id == model.id)
-                                    .on_click(move |_, window, cx| {
-                                        let _ = view.update(cx, |desk, cx| {
-                                            desk.switch_provider(
-                                                HistoryProvider::Ai,
-                                                Some(model_id.clone()),
-                                                window,
-                                                cx,
-                                            )
-                                        });
-                                    }),
-                            );
-                        }
-                        menu.scrollable(true).max_w(px(300.))
-                    })
-                    .into_any_element();
-            }
-            let id = (provider == HistoryProvider::Ai).then(|| config.active_model_id.clone());
-            button
-                .on_click(cx.listener(move |desk, _, window, cx| {
-                    desk.switch_provider(provider.clone(), id.clone(), window, cx)
-                }))
-                .into_any_element()
-        })
-        .collect()
+    fn providers(&self, cx: &Context<Self>) -> Div {
+        ui::segments(cx).children(
+            [
+                HistoryProvider::Google,
+                HistoryProvider::Microsoft,
+                HistoryProvider::Ai,
+            ]
+            .into_iter()
+            .map(|provider| {
+                let selected = self.provider(cx) == provider;
+                let label = engine_label(&provider);
+                let button = ui::segment(label, label, selected, cx).px_2();
+                let config = self.services.config.read(cx);
+                if provider == HistoryProvider::Ai && config.models.len() > 1 {
+                    let view = cx.weak_entity();
+                    let config = self.services.config.clone();
+                    let current = self.requests.model_id.clone();
+                    return button
+                        .dropdown_caret(true)
+                        .dropdown_menu_with_anchor(Corner::BottomRight, move |mut menu, _, cx| {
+                            let config = config.read(cx);
+                            let id = current.as_ref().unwrap_or(&config.active_model_id);
+                            for model in &config.models {
+                                let view = view.clone();
+                                let model_id = model.id.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(model.name.clone())
+                                        .checked(selected && *id == model.id)
+                                        .on_click(move |_, window, cx| {
+                                            let _ = view.update(cx, |desk, cx| {
+                                                desk.switch_provider(
+                                                    HistoryProvider::Ai,
+                                                    Some(model_id.clone()),
+                                                    window,
+                                                    cx,
+                                                )
+                                            });
+                                        }),
+                                );
+                            }
+                            menu.scrollable(true).max_w(px(300.))
+                        })
+                        .into_any_element();
+                }
+                let id = (provider == HistoryProvider::Ai).then(|| config.active_model_id.clone());
+                button
+                    .on_click(cx.listener(move |desk, _, window, cx| {
+                        desk.switch_provider(provider.clone(), id.clone(), window, cx)
+                    }))
+                    .into_any_element()
+            }),
+        )
     }
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -473,6 +515,145 @@ fn engine_label(provider: &HistoryProvider) -> &'static str {
     }
 }
 
+impl Desk {
+    fn toolbar(&self, narrow: bool, cx: &Context<Self>) -> Div {
+        let modes =
+            [(Mode::Translation, "翻译"), (Mode::Dictionary, "词典")].map(|(mode, label)| {
+                ui::segment(label, label, self.requests.mode == mode, cx)
+                    .w(px(72.))
+                    .h_7()
+                    .on_click(
+                        cx.listener(move |desk, _, window, cx| desk.switch_mode(mode, window, cx)),
+                    )
+            });
+        let tool = |id, icon: IconName, label: &'static str| {
+            Button::new(id)
+                .ghost()
+                .compact()
+                .tooltip(label)
+                .px_2()
+                .h_8()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .text_sm()
+                        .text_color(cx.theme().secondary_foreground)
+                        .child(gpui_component::Icon::new(icon).size_4())
+                        .when(!narrow, |row| row.child(label)),
+                )
+        };
+        let history = if self.sidebar.is_some() {
+            tool("history", IconName::PanelLeftClose, "收起历史").bg(cx.theme().muted)
+        } else {
+            tool("history", IconName::PanelLeft, "历史")
+        };
+        h_flex()
+            .h(px(56.))
+            .flex_shrink_0()
+            .gap_2()
+            .px_4()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(ui::segments(cx).children(modes))
+            .child(div().flex_1())
+            .child(
+                tool("screenshot", IconName::Inspector, "截图翻译").on_click(
+                    cx.listener(|desk, _, _, cx| screenshot::start(desk.services.clone(), cx)),
+                ),
+            )
+            .child(
+                history
+                    .on_click(cx.listener(|desk, _, window, cx| desk.toggle_history(window, cx))),
+            )
+            .child(
+                tool("settings", IconName::Settings, "设置")
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettings), cx)),
+            )
+    }
+
+    fn footer(&self, narrow: bool, cx: &Context<Self>) -> Div {
+        let translation = self.requests.mode == Mode::Translation;
+        let status = if self.composing {
+            "正在输入"
+        } else if self.requests.active.is_some() {
+            if translation {
+                "正在翻译…"
+            } else {
+                "正在查词…"
+            }
+        } else if self.stopped {
+            "已停止"
+        } else if self.error.is_some() {
+            "查询失败"
+        } else if self.requests.result().is_some() {
+            "已完成"
+        } else if translation {
+            "输入后自动翻译"
+        } else {
+            "输入后自动查词"
+        };
+        let info = || {
+            h_flex()
+                .gap_2()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(
+                    div()
+                        .font(ui::numeric_font(cx))
+                        .child(format!("{} 个字符", self.requests.source.chars().count())),
+                )
+                .child(div().h_3().w_px().bg(cx.theme().input))
+                .child(status)
+        };
+        let action = if let Some(request) = &self.requests.active {
+            let id = request.id;
+            Button::new("stop")
+                .label("停止")
+                .on_click(cx.listener(move |desk, _, _, cx| {
+                    if desk.stop_request(id) {
+                        cx.notify();
+                    }
+                }))
+        } else {
+            let label = if self.error.is_some() || self.stopped {
+                "重试"
+            } else if translation {
+                "翻译"
+            } else {
+                "查词"
+            };
+            let disabled = !self.requests.can_begin(self.composing);
+            let submit = if disabled {
+                Button::new("submit")
+                    .disabled(true)
+                    .child(div().text_color(cx.theme().muted_foreground).child(label))
+                    .child(ui::keycap("⌘ ↩", cx))
+            } else {
+                ui::primary("submit", label, cx).child(ui::primary_keycap("⌘ ↩", cx))
+            };
+            submit.on_click(cx.listener(|desk, _, window, cx| desk.start(window, cx)))
+        };
+        let stacked = narrow && translation;
+        v_flex()
+            .flex_shrink_0()
+            .gap_2()
+            .px_4()
+            .py_3()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .when(stacked, |bar| bar.child(info()))
+            .child(
+                h_flex()
+                    .gap_3()
+                    .when(!stacked, |bar| bar.child(info()))
+                    .when(stacked, |bar| bar.child(self.providers(cx)))
+                    .child(div().flex_1())
+                    .when(translation && !stacked, |bar| bar.child(self.providers(cx)))
+                    .child(action.small().h_8().min_w(px(96.))),
+            )
+    }
+}
+
 impl Render for Desk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.popup.is_some() {
@@ -482,48 +663,29 @@ impl Render for Desk {
             Ok(keys) => keys.warnings.as_slice(),
             Err(error) => std::slice::from_ref(error),
         };
-        let theme = cx.theme();
-        let background = theme.background;
-        let foreground = theme.foreground;
-        let muted = theme.muted_foreground;
-        let border = theme.border;
-        let danger = theme.danger;
-        let mode = self.requests.mode;
-        let active_id = self.requests.active.as_ref().map(|request| request.id);
-        let status = if self.composing {
-            "正在输入"
-        } else if self.requests.active.is_some() {
-            "请求中…"
-        } else if self.stopped {
-            "已停止"
-        } else if self.requests.result().is_some() {
-            "已完成"
-        } else {
-            "⌘Enter 立即查询"
-        };
-        let narrow = window.viewport_size().width < px(620.);
+        let width = window.viewport_size().width;
+        let narrow = width < ui::TWO_PANES;
         let history_only = self.sidebar.is_some() && narrow;
-        let panes = if narrow || (self.sidebar.is_some() && window.viewport_size().width < px(875.))
-        {
+        let stacked =
+            narrow || (self.sidebar.is_some() && width < ui::TWO_PANES + ui::SIDEBAR_WIDTH);
+        let panes = if stacked {
             v_resizable("vertical")
         } else {
             h_resizable("horizontal")
         };
-
-        div()
+        v_flex()
             .size_full()
-            .flex()
-            .flex_col()
-            .bg(background)
-            .text_color(foreground)
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
             .key_context("Desk")
             .when_some(
                 self.services.updates.read(cx).available(),
                 |desk, version| {
                     desk.child(
                         Button::new("new-version")
+                            .small()
                             .ghost()
-                            .label(format!("发现新版本 {version}，打开设置查看"))
+                            .label(format!("新版本 {version}，在设置中查看"))
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(Box::new(OpenSettings), cx)
                             }),
@@ -531,57 +693,7 @@ impl Render for Desk {
                 },
             )
             .on_action(cx.listener(|this, _: &Submit, window, cx| this.start(window, cx)))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .p_2()
-                    .border_b_1()
-                    .border_color(border)
-                    .when(!narrow, |bar| bar.child(div().flex_1()))
-                    .children(
-                        [(Mode::Translation, "翻译"), (Mode::Dictionary, "词典")]
-                            .into_iter()
-                            .map(|(mode, label)| {
-                                let mut button = Button::new(label).label(label);
-                                if self.requests.mode == mode {
-                                    button = button.primary();
-                                }
-                                button.on_click(cx.listener(move |desk, _, window, cx| {
-                                    desk.switch_mode(mode, window, cx)
-                                }))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .justify_end()
-                            .gap_1()
-                            .child(Button::new("screenshot").ghost().label("截图").on_click(
-                                cx.listener(|desk, _, _, cx| {
-                                    screenshot::start(desk.services.clone(), cx)
-                                }),
-                            ))
-                            .child(
-                                Button::new("history")
-                                    .ghost()
-                                    .label(if self.sidebar.is_some() {
-                                        "收起"
-                                    } else {
-                                        "历史"
-                                    })
-                                    .on_click(cx.listener(|desk, _, window, cx| {
-                                        desk.toggle_history(window, cx)
-                                    })),
-                            )
-                            .child(Button::new("settings").ghost().label("设置").on_click(
-                                |_, window, cx| window.dispatch_action(Box::new(OpenSettings), cx),
-                            )),
-                    ),
-            )
+            .child(self.toolbar(narrow, cx))
             .child(
                 div()
                     .flex()
@@ -589,48 +701,17 @@ impl Render for Desk {
                     .min_h_0()
                     .children(self.sidebar.clone())
                     .when(!history_only, |body| {
-                        body.child(
-                            div().flex_1().min_w_0().child(
-                                panes
-                                    .child(
-                                        resizable_panel().child(
-                                            div()
-                                                .size_full()
-                                                .flex()
-                                                .flex_col()
-                                                .p_3()
-                                                .gap_2()
-                                                .child(self.pane_header(Pane::Source, cx))
-                                                .child(
-                                                    div().flex_1().min_h_0().child(
-                                                        Input::new(&self.input)
-                                                            .h_full()
-                                                            .appearance(false),
-                                                    ),
-                                                ),
-                                        ),
-                                    )
-                                    .child(
-                                        resizable_panel().child(
-                                            div()
-                                                .size_full()
-                                                .flex()
-                                                .flex_col()
-                                                .p_3()
-                                                .gap_2()
-                                                .child(self.pane_header(Pane::Result, cx))
-                                                .child(
-                                                    div().flex_1().min_h_0().child(
-                                                        Input::new(&self.output)
-                                                            .h_full()
-                                                            .appearance(false)
-                                                            .disabled(true),
-                                                    ),
-                                                ),
-                                        ),
-                                    ),
-                            ),
-                        )
+                        body.child(div().flex_1().min_w_0().child(panes.children(
+                            [Pane::Source, Pane::Result].map(|pane| {
+                                let panel = resizable_panel();
+                                let panel = if stacked {
+                                    panel
+                                } else {
+                                    panel.size_range(px(160.)..Pixels::MAX)
+                                };
+                                panel.child(self.pane(pane, stacked, cx))
+                            }),
+                        )))
                     }),
             )
             .child(
@@ -639,8 +720,8 @@ impl Render for Desk {
                     .max_h(px(48.))
                     .overflow_y_scroll()
                     .text_sm()
-                    .text_color(danger)
-                    .px_3()
+                    .text_color(cx.theme().danger)
+                    .px_4()
                     .children(
                         self.error
                             .iter()
@@ -649,41 +730,9 @@ impl Render for Desk {
                             .map(|error| div().py_1().child(error.clone())),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_2()
-                    .p_2()
-                    .border_t_1()
-                    .border_color(border)
-                    .child(div().text_sm().text_color(muted).flex_1().child(format!(
-                        "{} 字符 · {status}",
-                        self.requests.source.chars().count()
-                    )))
-                    .when(mode == Mode::Translation, |bar| {
-                        bar.children(self.provider_buttons(cx))
-                    })
-                    .when_some(active_id, |bar, id| {
-                        bar.child(Button::new("stop").label("停止").on_click(cx.listener(
-                            move |desk, _, _, cx| {
-                                if desk.stop_request(id) {
-                                    cx.notify();
-                                }
-                            },
-                        )))
-                    })
-                    .child(
-                        Button::new("submit")
-                            .label(if self.error.is_some() {
-                                "重试"
-                            } else {
-                                "查询"
-                            })
-                            .on_click(cx.listener(|desk, _, window, cx| desk.start(window, cx))),
-                    ),
-            )
+            .when(!history_only || self.requests.active.is_some(), |desk| {
+                desk.child(self.footer(narrow, cx))
+            })
             .into_any_element()
     }
 }
@@ -767,10 +816,10 @@ fn start(
             ..Default::default()
         },
         |window, cx| {
-            Theme::sync_system_appearance(Some(window), cx);
+            ui::sync_theme(window, cx);
             let desk = cx.new(|cx| {
                 cx.observe_window_appearance(window, |_, window, cx| {
-                    Theme::sync_system_appearance(Some(window), cx);
+                    ui::sync_theme(window, cx);
                 })
                 .detach();
                 Desk::new(services, window, cx)
@@ -808,19 +857,29 @@ impl Render for StartupError {
             .flex()
             .flex_col()
             .gap_3()
-            .p_5()
-            .child(div().text_lg().child("无法启动翻译翻译"))
+            .p_6()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .text_lg()
+                    .font_medium()
+                    .child(IconName::TriangleAlert)
+                    .child("翻译翻译无法启动"),
+            )
             .child(
                 div()
                     .id("startup-error")
-                    .max_h(px(90.))
+                    .max_h(px(88.))
+                    .text_sm()
+                    .text_color(theme.danger)
                     .overflow_y_scroll()
                     .child(self.error.clone()),
             )
             .child(
-                div().text_sm().child(
-                    "请退出其他正在运行的版本，再重试。如果问题仍然存在，请先备份本地数据。",
-                ),
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("请退出其他版本后重试。若仍无法启动，请先备份本地数据。"),
             )
             .child(
                 div()
@@ -833,26 +892,22 @@ impl Render for StartupError {
                             .label("退出")
                             .on_click(|_, _, cx| cx.quit()),
                     )
-                    .child(
-                        Button::new("retry")
-                            .primary()
-                            .label("重试")
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                match start(&view.home, view.isolated.as_deref(), cx) {
-                                    Ok(()) => window.remove_window(),
-                                    Err(error) => {
-                                        view.error = error;
-                                        cx.notify();
-                                    }
-                                }
-                            })),
-                    ),
+                    .child(ui::primary("retry", "重试", cx).on_click(cx.listener(
+                        |view, _, window, cx| match start(&view.home, view.isolated.as_deref(), cx)
+                        {
+                            Ok(()) => window.remove_window(),
+                            Err(error) => {
+                                view.error = error;
+                                cx.notify();
+                            }
+                        },
+                    ))),
             )
     }
 }
 
 fn show_startup_error(home: PathBuf, isolated: Option<PathBuf>, error: String, cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(500.), px(245.)), cx);
+    let bounds = Bounds::centered(None, size(px(500.), px(248.)), cx);
     let result = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -864,7 +919,7 @@ fn show_startup_error(home: PathBuf, isolated: Option<PathBuf>, error: String, c
             ..Default::default()
         },
         |window, cx| {
-            Theme::sync_system_appearance(Some(window), cx);
+            ui::sync_theme(window, cx);
             cx.new(|cx| {
                 let error = cx.new(|_| StartupError {
                     home,

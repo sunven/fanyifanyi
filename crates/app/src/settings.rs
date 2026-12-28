@@ -2,7 +2,9 @@ use super::*;
 use fanyi_core::{Model, model_api_key};
 use fanyi_platform::hotkeys::{Action, Shortcut, current_shortcut, display_shortcut};
 use gpui_component::switch::Switch;
-use gpui_component::{Disableable, Sizable, StyledExt, h_flex, input::InputEvent, v_flex};
+use gpui_component::{
+    Disableable, IconName, Sizable, StyledExt, h_flex, input::InputEvent, v_flex,
+};
 use std::{cell::Cell, path::Path};
 
 pub(super) fn register(services: Services, cx: &mut App) {
@@ -20,7 +22,7 @@ pub(super) fn register(services: Services, cx: &mut App) {
                 return;
             }
         }
-        let bounds = Bounds::centered(None, size(px(540.), px(480.)), cx);
+        let bounds = Bounds::centered(None, size(px(540.), px(432.)), cx);
         let result = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -207,32 +209,38 @@ impl Settings {
         ];
         v_flex()
             .gap_4()
-            .child(div().font_semibold().child(if editor.id.is_empty() {
-                "添加模型"
-            } else {
-                "编辑模型"
-            }))
+            .child(
+                div()
+                    .text_lg()
+                    .font_medium()
+                    .child(if editor.id.is_empty() {
+                        "添加模型"
+                    } else {
+                        "编辑模型"
+                    }),
+            )
             .children(fields.map(|(label, input)| {
                 h_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .w(px(110.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(label),
-                    )
+                    .gap_3()
+                    .child(div().w(px(100.)).flex_shrink_0().child(label))
                     .child(div().flex_1().min_w_0().child(
                         Input::new(input).when(label == "API Key", |input| input.mask_toggle()),
                     ))
             }))
             .child(
-                div()
+                v_flex()
+                    .pl(px(112.))
+                    .gap_1()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("测试会向上方地址发送固定测试语句。清空 API Key 并保存会删除已有密钥。"),
+                    .child("测试连接会向上方地址发送固定测试语句")
+                    .child("清空 API Key 并保存会删除已有密钥"),
             )
             .child(
                 h_flex()
+                    .pt_4()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
                     .gap_2()
                     .child(
                         Button::new("test")
@@ -242,18 +250,15 @@ impl Settings {
                     )
                     .child(div().flex_1())
                     .child(self.cancel(cx))
-                    .child(
-                        Button::new("save")
-                            .primary()
-                            .label("保存")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let Some(editor) = &this.editor else { return };
-                                let (draft, key) = editor.draft(cx);
-                                this.change(cx, |config, dir| {
-                                    config.save_model(dir, draft, &key).map(|_| ())
-                                });
-                            })),
-                    ),
+                    .child(ui::primary("save", "保存", cx).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            let Some(editor) = &this.editor else { return };
+                            let (draft, key) = editor.draft(cx);
+                            this.change(cx, |config, dir| {
+                                config.save_model(dir, draft, &key).map(|_| ())
+                            });
+                        },
+                    ))),
             )
     }
 
@@ -270,25 +275,44 @@ impl Settings {
     }
 
     fn confirmation(&self, confirm: &Confirm, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let label = match confirm {
-            Confirm::Delete(model) => format!("删除「{}」和对应的 API Key？", model.name),
-            Confirm::Reset => "重置默认引擎并移除所有自定义模型和对应的 API Key？".into(),
-        };
-        v_flex().gap_4().child(label).child(
-            h_flex().justify_end().gap_2().child(self.cancel(cx)).child(
-                Button::new("confirm")
-                    .danger()
-                    .label("确认")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(action) = this.confirm.take() {
-                            this.change(cx, |config, dir| match action {
-                                Confirm::Delete(model) => config.delete_model(dir, &model.id),
-                                Confirm::Reset => config.reset(dir),
-                            });
-                        }
-                    })),
+        let (title, detail, action) = match confirm {
+            Confirm::Delete(model) => (
+                "删除模型？",
+                format!("将删除「{}」和对应的 API Key", model.name),
+                "删除模型",
             ),
-        )
+            Confirm::Reset => (
+                "恢复默认引擎与模型？",
+                "将移除所有自定义模型，并清除已保存的模型密钥".into(),
+                "恢复默认",
+            ),
+        };
+        v_flex()
+            .gap_3()
+            .child(div().text_lg().font_medium().child(title))
+            .child(div().text_color(cx.theme().muted_foreground).child(detail))
+            .child(
+                h_flex()
+                    .pt_3()
+                    .justify_end()
+                    .gap_2()
+                    .child(self.cancel(cx))
+                    .child(
+                        Button::new("confirm")
+                            .danger()
+                            .child(div().text_color(cx.theme().danger_foreground).child(action))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(action) = this.confirm.take() {
+                                    this.change(cx, |config, dir| match action {
+                                        Confirm::Delete(model) => {
+                                            config.delete_model(dir, &model.id)
+                                        }
+                                        Confirm::Reset => config.reset(dir),
+                                    });
+                                }
+                            })),
+                    ),
+            )
     }
 
     fn catalog(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -300,14 +324,13 @@ impl Settings {
         ]
         .map(|provider| {
             let label = engine_label(&provider);
-            Button::new(label)
-                .label(label)
-                .when(config.translation_provider == provider, |b| b.primary())
-                .on_click(cx.listener(move |this, _, _, cx| {
+            ui::segment(label, label, config.translation_provider == provider, cx).on_click(
+                cx.listener(move |this, _, _, cx| {
                     this.change(cx, |cfg, dir| cfg.set_provider(dir, provider.clone()))
-                }))
+                }),
+            )
         });
-        let models = config.models.iter().map(|model| {
+        let models = config.models.iter().enumerate().map(|(index, model)| {
             let active = model.id == config.active_model_id;
             let id = model.id.clone();
             let edit = model.clone();
@@ -315,14 +338,16 @@ impl Settings {
             h_flex()
                 .id(SharedString::from(model.id.clone()))
                 .gap_1()
-                .py_2()
-                .border_b_1()
-                .border_color(cx.theme().border)
+                .h(px(60.))
+                .px_3()
+                .when(index > 0, |row| {
+                    row.border_t_1().border_color(cx.theme().border)
+                })
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .child(div().truncate().child(model.name.clone()))
+                        .child(div().truncate().font_medium().child(model.name.clone()))
                         .child(
                             div()
                                 .truncate()
@@ -331,25 +356,37 @@ impl Settings {
                                 .child(model.model.clone()),
                         ),
                 )
-                .child(
-                    Button::new("active")
-                        .small()
-                        .label(if active {
-                            "当前模型"
-                        } else {
-                            "设为当前"
-                        })
-                        .disabled(active)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                .when(active, |row| {
+                    row.child(
+                        h_flex()
+                            .px_3()
+                            .gap_1()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(IconName::Check)
+                            .child("当前模型"),
+                    )
+                })
+                .when(!active, |row| {
+                    row.child(Button::new("active").small().label("设为当前").on_click(
+                        cx.listener(move |this, _, _, cx| {
                             this.change(cx, |cfg, dir| cfg.set_active_model(dir, &id))
+                        }),
+                    ))
+                })
+                .child(
+                    Button::new("edit")
+                        .small()
+                        .compact()
+                        .ghost()
+                        .label("编辑")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.edit(Some(&edit), window, cx)
                         })),
                 )
-                .child(Button::new("edit").small().ghost().label("编辑").on_click(
-                    cx.listener(move |this, _, window, cx| this.edit(Some(&edit), window, cx)),
-                ))
                 .child(
                     Button::new("delete")
                         .small()
+                        .compact()
                         .ghost()
                         .label("删除")
                         .disabled(config.models.len() <= 1)
@@ -361,38 +398,52 @@ impl Settings {
                 )
         });
         v_flex()
-            .gap_3()
+            .gap_2()
             .child(
                 h_flex()
                     .gap_2()
-                    .child(div().flex_1().font_semibold().child("默认引擎"))
-                    .children(providers),
+                    .child(div().flex_1().text_base().font_medium().child("默认引擎"))
+                    .child(ui::segments(cx).children(providers)),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("更改后从下一段原文开始使用，当前译文会保留。"),
+                    .child("新引擎从下一段原文开始生效，当前译文会保留"),
             )
             .child(
                 h_flex()
-                    .pt_3()
+                    .mt_3()
+                    .pt_4()
                     .justify_between()
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .child(div().font_semibold().child("AI 模型"))
+                    .child(div().text_base().font_medium().child("AI 模型"))
                     .child(
-                        Button::new("add").small().label("添加模型").on_click(
-                            cx.listener(|this, _, window, cx| this.edit(None, window, cx)),
-                        ),
+                        Button::new("add")
+                            .small()
+                            .h_7()
+                            .icon(IconName::Plus)
+                            .label("添加模型")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.edit(None, window, cx)),
+                            ),
                     ),
             )
-            .children(models)
+            .child(
+                v_flex()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(px(12.))
+                    .children(models),
+            )
             .child(
                 h_flex().child(
                     Button::new("reset")
                         .small()
+                        .compact()
                         .ghost()
+                        .icon(IconName::Undo2)
                         .label("恢复默认引擎与模型")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.confirm = Some(Confirm::Reset);
@@ -404,14 +455,17 @@ impl Settings {
             .child(
                 h_flex()
                     .gap_2()
-                    .pt_3()
+                    .mt_2()
+                    .pt_4()
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .child(div().flex_1().font_semibold().child("全局快捷键"))
+                    .child(div().flex_1().text_base().font_medium().child("全局快捷键"))
                     .children(
                         [Action::Selection, Action::Clipboard, Action::Screenshot].map(|action| {
                             Button::new(action.name())
                                 .small()
+                                .h_7()
+                                .px_2()
                                 .label(action.name())
                                 .disabled(self.services.hotkeys.read(cx).is_err())
                                 .on_click(
@@ -448,7 +502,7 @@ impl Render for Settings {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p_5()
+                    .p_6()
                     .child(body),
             )
             .when_some(self.message.as_ref(), |panel, message| {
@@ -456,7 +510,19 @@ impl Render for Settings {
                     Ok(text) => (cx.theme().foreground, text.to_string()),
                     Err(error) => (cx.theme().danger, error.clone()),
                 };
-                panel.child(div().px_5().py_2().text_color(color).child(text))
+                panel.child(
+                    div()
+                        .id("settings-message")
+                        .max_h(px(96.))
+                        .overflow_y_scroll()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().muted)
+                        .px_6()
+                        .py_3()
+                        .text_color(color)
+                        .child(text),
+                )
             })
     }
 }
@@ -527,9 +593,10 @@ impl Settings {
             .child(
                 h_flex()
                     .justify_between()
-                    .child(div().font_semibold().child(action.name()))
+                    .child(div().text_lg().font_medium().child(action.name()))
                     .child(
                         Switch::new("enabled")
+                            .label("启用快捷键")
                             .checked(binding.draft.enabled)
                             .on_click(cx.listener(|this, enabled: &bool, _, cx| {
                                 let binding = this.binding.as_mut().unwrap();
@@ -545,19 +612,34 @@ impl Settings {
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child(match action {
-                        Action::Screenshot => "仅在本机识别框选区域中的英文，需要屏幕录制权限。",
-                        Action::Selection => "读取其他应用中的选中文字，需要辅助功能权限。",
-                        Action::Clipboard => "仅在按下快捷键时读取剪贴板中的文字。",
+                        Action::Screenshot => "在本机识别框选区域中的英文，需要屏幕录制权限",
+                        Action::Selection => "读取其他应用中的选中文字，需要辅助功能权限",
+                        Action::Clipboard => "仅在按下快捷键时读取剪贴板中的文字",
                     }),
             )
             .child(
                 h_flex()
                     .gap_2()
-                    .child(div().flex_1().child(if recording {
-                        "请按组合键，Esc 取消".to_string()
-                    } else {
-                        display_shortcut(&binding.draft.shortcut)
-                    }))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .gap_2()
+                            .when(recording, |row| {
+                                row.child("按下组合键")
+                                    .child(ui::keycap("Esc", cx))
+                                    .child("取消")
+                            })
+                            .when(!recording, |row| {
+                                row.child(ui::keycap(
+                                    display_shortcut(&binding.draft.shortcut)
+                                        .replace("Control+", "⌃")
+                                        .replace("Option+", "⌥")
+                                        .replace("Shift+", "⇧")
+                                        .replace("Command+", "⌘"),
+                                    cx,
+                                ))
+                            }),
+                    )
                     .child(
                         Button::new("record")
                             .label(if recording {
@@ -582,11 +664,19 @@ impl Settings {
                     ),
             )
             .child(
-                h_flex().justify_end().gap_2().child(self.cancel(cx)).child(
-                    Button::new("save")
-                        .primary()
-                        .label("保存")
-                        .disabled(recording)
+                h_flex()
+                    .pt_4()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .justify_end()
+                    .gap_2()
+                    .child(self.cancel(cx))
+                    .child(
+                        (if recording {
+                            Button::new("save").label("保存").disabled(true)
+                        } else {
+                            ui::primary("save", "保存", cx)
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let draft = this.binding.as_ref().unwrap().draft.clone();
                             let result = this.services.hotkeys.update(cx, |keys, cx| {
@@ -602,7 +692,7 @@ impl Settings {
                             this.message = Some(result.map(|_| "快捷键已保存"));
                             cx.notify();
                         })),
-                ),
+                    ),
             )
     }
 }
