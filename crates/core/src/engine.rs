@@ -29,31 +29,82 @@ fn response_detail(body: &str) -> String {
     message.chars().take(300).collect()
 }
 
-use std::{path::Path, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    path::Path,
+    time::Duration,
+};
+
+use reqwest::{Url, redirect::Policy};
 
 use crate::{HistoryKind, HistoryProvider, Model, model_api_key};
 
-fn ai_endpoint(base: &str, model: &str, key: &str) -> Result<String, String> {
-    let mut base = base.trim().trim_end_matches('/');
+fn ai_endpoint(base: &str, model: &str, key: &str) -> Result<Url, String> {
+    let mut url = Url::parse(base.trim()).map_err(|_| "API Base URL 无效")?;
+    match (url.scheme(), url.host_str()) {
+        ("https", Some(_)) | ("http", Some("localhost")) => {}
+        ("http", Some(host))
+            if host
+                .trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback()) => {}
+        ("http", _) => return Err("远程 AI 模型的 API Base URL 必须使用 HTTPS".into()),
+        _ => return Err("API Base URL 必须使用 HTTP 或 HTTPS".into()),
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("API Base URL 不应包含用户名或密码".into());
+    }
+    let path = url.path().trim_end_matches('/');
     let suffix = "/chat/completions";
-    if base.to_ascii_lowercase().ends_with(suffix) {
-        base = base[..base.len() - suffix.len()].trim_end_matches('/');
-    }
-    if !base.starts_with("https://") && !base.starts_with("http://") {
-        return Err("API Base URL 必须以 http:// 或 https:// 开头".into());
-    }
+    let base_path = if path.to_ascii_lowercase().ends_with(suffix) {
+        path[..path.len() - suffix.len()].trim_end_matches('/')
+    } else {
+        path
+    };
+    url.set_path(&format!("{base_path}{suffix}"));
+    url.set_fragment(None);
     if key.trim().is_empty() {
         return Err("请先填写 API Key".into());
     }
     if model.trim().is_empty() {
         return Err("请填写模型标识".into());
     }
-    Ok(format!("{base}{suffix}"))
+    Ok(url)
+}
+
+fn completion_content(body: &str) -> Result<String, String> {
+    let response: serde_json::Value =
+        serde_json::from_str(body).map_err(|error| format!("解析 AI 模型响应失败：{error}"))?;
+    let choice = &response["choices"][0];
+    if choice["finish_reason"].as_str() == Some("length") {
+        return Err("AI 模型响应因达到长度上限被截断，请缩短原文后重试".into());
+    }
+    choice["message"]["content"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "AI 模型响应缺少文本".into())
+}
+
+fn same_origin_redirects() -> Policy {
+    Policy::custom(|attempt| {
+        // A 307 or 308 can resend the translation text even if auth is stripped.
+        if attempt
+            .previous()
+            .last()
+            .is_some_and(|url| url.origin() != attempt.url().origin())
+        {
+            return attempt.stop();
+        }
+        Policy::default().redirect(attempt)
+    })
 }
 
 pub struct Translator {
     web: web::WebTranslator,
     http: reqwest::Client,
+    loopback_http: reqwest::Client,
 }
 
 impl Translator {
@@ -62,18 +113,39 @@ impl Translator {
             web: web::WebTranslator::new()?,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(60))
+                .https_only(true)
+                .redirect(same_origin_redirects())
+                .build()?,
+            loopback_http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(60))
+                .no_proxy()
+                .resolve_to_addrs(
+                    "localhost",
+                    &[
+                        SocketAddr::from(([127, 0, 0, 1], 0)),
+                        SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 0)),
+                    ],
+                )
+                .redirect(same_origin_redirects())
                 .build()?,
         })
     }
 
+    fn ai_request(&self, url: Url) -> reqwest::RequestBuilder {
+        if url.scheme() == "http" {
+            self.loopback_http.post(url)
+        } else {
+            self.http.post(url)
+        }
+    }
+
     pub async fn test_model(&self, base_url: &str, model: &str, key: &str) -> Result<(), String> {
         let response = self
-            .http
-            .post(ai_endpoint(base_url, model, key)?)
+            .ai_request(ai_endpoint(base_url, model, key)?)
             .timeout(Duration::from_secs(15))
             .bearer_auth(key.trim())
             .json(&serde_json::json!({
-                "model": model.trim(), "max_tokens": 8, "temperature": 0,
+                "model": model.trim(),
                 "messages": [{"role": "user", "content": "Reply with OK."}]
             }))
             .send()
@@ -89,7 +161,11 @@ impl Translator {
             })?;
         let status = response.status();
         if status.is_success() {
-            return Ok(());
+            let body = response
+                .text()
+                .await
+                .map_err(|_| "读取测试响应失败，请检查网络连接或 API Base URL")?;
+            return completion_content(&body).map(|_| ());
         }
         let message = match status.as_u16() {
             400 => "请求被拒绝，请检查模型标识和 API Base URL",
@@ -129,7 +205,7 @@ impl Translator {
                         "请把截图 OCR 识别的文本翻译成简体中文，只输出译文。"
                     }
                 };
-                let response = self.http.post(url)
+                let response = self.ai_request(url)
                     .bearer_auth(key.trim())
                     .json(&serde_json::json!({"model": model.model.trim(), "messages": [{"role": "user", "content": format!("{prompt}
 
@@ -141,18 +217,11 @@ impl Translator {
                 let body = response
                     .text()
                     .await
-                    .map_err(|error| format!("读取翻译响应失败：{error}"))?;
+                    .map_err(|error| format!("读取翻译响应失败：{}", error.without_url()))?;
                 if !status.is_success() {
                     return Err(format!("翻译服务返回 {status}。{}", response_detail(&body)));
                 }
-                let json: serde_json::Value = serde_json::from_str(&body)
-                    .map_err(|error| format!("解析翻译响应失败：{error}"))?;
-                json.pointer("/choices/0/message/content")
-                    .and_then(|value| value.as_str())
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_owned)
-                    .ok_or_else(|| "翻译响应缺少译文".into())
+                completion_content(&body)
             }
         }
     }

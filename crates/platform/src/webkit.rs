@@ -32,8 +32,10 @@ pub fn read_legacy_settings(website_data: &Path) -> Result<Option<LegacySettings
                 continue;
             }
             let db = client.path().join("LocalStorage/localstorage.sqlite3");
-            if db.try_exists().map_err(error)? {
-                return read_database(&db);
+            if db.try_exists().map_err(error)?
+                && let Some(settings) = read_database(&db)?
+            {
+                return Ok(Some(settings));
             }
         }
     }
@@ -88,8 +90,7 @@ fn read_database(db: &Path) -> Result<Option<LegacySettings>, String> {
 mod tests {
     use super::*;
 
-    fn fixture(root: &Path, origin: &[u8], key: &str, contents: &str) -> std::path::PathBuf {
-        let dir = root.join("Default/hash/hash");
+    fn fixture(dir: &Path, origin: &[u8], key: &str, contents: &str) -> std::path::PathBuf {
         fs::create_dir_all(dir.join("LocalStorage")).unwrap();
         fs::write(dir.join("origin"), origin).unwrap();
         let db = dir.join("LocalStorage/localstorage.sqlite3");
@@ -112,18 +113,32 @@ mod tests {
     fn reads_only_the_release_origin_without_changing_its_database() {
         let root = tempfile::tempdir().unwrap();
         let value = r#"{"name":"测试 🦀"}"#;
-        let db = fixture(
-            root.path(),
-            b"http://localhost",
-            "ai_config_metadata_v1",
-            value,
-        );
+        let client = root.path().join("Default/hash/hash");
+        let db = fixture(&client, b"http://localhost", "ai_config_metadata_v1", value);
         assert!(read_legacy_settings(root.path()).unwrap().is_none());
-        fs::write(root.path().join("Default/hash/hash/origin"), RELEASE).unwrap();
+        fs::write(client.join("origin"), RELEASE).unwrap();
         let before = fs::read(&db).unwrap();
         assert!(
             matches!(read_legacy_settings(root.path()).unwrap(), Some(LegacySettings::Metadata(raw)) if raw == value)
         );
         assert_eq!(fs::read(db).unwrap(), before);
+    }
+
+    #[test]
+    fn skips_a_matching_database_that_has_no_model_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let site = root.path().join("Default/site");
+        fs::create_dir_all(site.join("one")).unwrap();
+        fs::create_dir_all(site.join("two")).unwrap();
+        let mut clients = fs::read_dir(&site).unwrap();
+        let first = clients.next().unwrap().unwrap().path();
+        let second = clients.next().unwrap().unwrap().path();
+        fixture(&first, RELEASE, "unrelated", "");
+        let value = r#"{"name":"model"}"#;
+        fixture(&second, RELEASE, "ai_configs", value);
+
+        assert!(
+            matches!(read_legacy_settings(root.path()).unwrap(), Some(LegacySettings::Inline(raw)) if raw == value)
+        );
     }
 }

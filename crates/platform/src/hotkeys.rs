@@ -1,30 +1,162 @@
 use std::{
     collections::HashMap,
+    ffi::c_void,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
 };
 
 use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
-    hotkey::{HotKey, Modifiers},
+    hotkey::{Code, HotKey, Modifiers},
 };
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSEventType};
 
-/// GPUI folds Shift into the typed symbol on the number row. Registration uses physical keys.
-pub fn current_digit() -> Option<(u8, bool)> {
+// Carbon virtual key codes in A–Z, 0–9 order, matching global-hotkey's macOS backend.
+const CHARACTER_KEYS: [u16; 36] = [
+    0x00, 0x0b, 0x08, 0x02, 0x0e, 0x03, 0x05, 0x04, 0x22, 0x26, 0x28, 0x25, 0x2e, 0x2d, 0x1f, 0x23,
+    0x0c, 0x0f, 0x01, 0x11, 0x20, 0x09, 0x0d, 0x07, 0x10, 0x06, 0x1d, 0x12, 0x13, 0x14, 0x15, 0x17,
+    0x16, 0x1a, 0x1c, 0x19,
+];
+const CHARACTERS: &[u8; CHARACTER_KEYS.len()] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+// The macOS backend registers F1–F20.
+const FUNCTION_KEYS: [u16; 20] = [
+    0x7a, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6d, 0x67, 0x6f, 0x69, 0x6b, 0x71, 0x6a,
+    0x40, 0x4f, 0x50, 0x5a,
+];
+
+/// Record the physical key and modifiers used by macOS global shortcut registration.
+pub fn current_shortcut() -> Option<String> {
     let event = NSApplication::sharedApplication(MainThreadMarker::new()?).currentEvent()?;
     if event.r#type() != NSEventType::KeyDown {
         return None;
     }
-    number_row_key(event.keyCode(), event.modifierFlags())
+    recorded_shortcut(event.keyCode(), event.modifierFlags())
 }
 
-fn number_row_key(code: u16, flags: NSEventModifierFlags) -> Option<(u8, bool)> {
-    // Carbon virtual key codes for Digit0 through Digit9, matching global-hotkey.
-    let codes = [0x1d, 0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1a, 0x1c, 0x19];
-    let digit = codes.iter().position(|&key| key == code)?;
-    Some((digit as u8, flags.contains(NSEventModifierFlags::Shift)))
+fn recorded_shortcut(code: u16, flags: NSEventModifierFlags) -> Option<String> {
+    use NSEventModifierFlags as Flag;
+    if !flags.intersects(Flag::Control | Flag::Option | Flag::Command) {
+        return None;
+    }
+    let mut shortcut = String::new();
+    for (flag, label) in [
+        (Flag::Control, "Ctrl+"),
+        (Flag::Option, "Alt+"),
+        (Flag::Shift, "Shift+"),
+        (Flag::Command, "Super+"),
+    ] {
+        if flags.contains(flag) {
+            shortcut.push_str(label);
+        }
+    }
+    if let Some(index) = CHARACTER_KEYS.iter().position(|&key| key == code) {
+        shortcut.push(char::from(CHARACTERS[index]));
+    } else {
+        let index = FUNCTION_KEYS.iter().position(|&key| key == code)?;
+        shortcut.push('F');
+        shortcut.push_str(&(index + 1).to_string());
+    }
+    Some(shortcut)
+}
+
+pub fn display_shortcut(shortcut: &str) -> String {
+    display_shortcut_with(shortcut, key_label)
+}
+
+fn display_shortcut_with(shortcut: &str, label: impl FnOnce(u16) -> Option<String>) -> String {
+    let Ok(key) = shortcut.parse::<HotKey>() else {
+        return shortcut.to_owned();
+    };
+    let mut display = String::new();
+    for (flag, name) in [
+        (Modifiers::CONTROL, "Control+"),
+        (Modifiers::ALT, "Option+"),
+        (Modifiers::SHIFT, "Shift+"),
+        (Modifiers::SUPER, "Command+"),
+    ] {
+        if key.mods.contains(flag) {
+            display.push_str(name);
+        }
+    }
+    let code = key.key.to_string();
+    let token = code
+        .strip_prefix("Key")
+        .or_else(|| code.strip_prefix("Digit"))
+        .unwrap_or(&code);
+    let translated = CHARACTERS
+        .iter()
+        .position(|&character| token.as_bytes() == [character])
+        .and_then(|index| label(CHARACTER_KEYS[index]));
+    display.push_str(translated.as_deref().unwrap_or(token));
+    display
+}
+
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    fn TISCopyCurrentKeyboardLayoutInputSource() -> *const c_void;
+    fn TISGetInputSourceProperty(source: *const c_void, property: *const c_void) -> *const c_void;
+    static kTISPropertyUnicodeKeyLayoutData: *const c_void;
+    fn LMGetKbdType() -> u8;
+    fn UCKeyTranslate(
+        layout: *const u8,
+        code: u16,
+        action: u16,
+        modifiers: u32,
+        keyboard_type: u32,
+        options: u32,
+        dead_key_state: *mut u32,
+        capacity: usize,
+        length: *mut usize,
+        characters: *mut u16,
+    ) -> i32;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
+    fn CFRelease(value: *const c_void);
+}
+
+fn key_label(code: u16) -> Option<String> {
+    MainThreadMarker::new()?;
+    const DISPLAY: u16 = 3;
+    const NO_DEAD_KEYS: u32 = 1;
+    let mut characters = [0; 16];
+    let mut length = 0;
+    // The layout bytes remain borrowed from the input source until after translation.
+    unsafe {
+        let source = TISCopyCurrentKeyboardLayoutInputSource();
+        if source.is_null() {
+            return None;
+        }
+        let data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
+        let layout = if data.is_null() {
+            std::ptr::null()
+        } else {
+            CFDataGetBytePtr(data)
+        };
+        let status = (!layout.is_null()).then(|| {
+            UCKeyTranslate(
+                layout,
+                code,
+                DISPLAY,
+                0,
+                u32::from(LMGetKbdType()),
+                NO_DEAD_KEYS,
+                &mut 0,
+                characters.len(),
+                &mut length,
+                characters.as_mut_ptr(),
+            )
+        });
+        CFRelease(source);
+        if status != Some(0) {
+            return None;
+        }
+    }
+    let label = String::from_utf16(characters.get(..length)?).ok()?;
+    (!label.trim().is_empty()).then(|| label.to_uppercase())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -182,6 +314,9 @@ fn parse_key(value: &str) -> Result<HotKey, String> {
     let key = value
         .parse::<HotKey>()
         .map_err(|error| format!("快捷键格式无效：{error}"))?;
+    if matches!(key.key, Code::F21 | Code::F22 | Code::F23 | Code::F24) {
+        return Err("macOS 全局快捷键仅支持 F1–F20".into());
+    }
     if !key
         .mods
         .intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SUPER)
@@ -229,7 +364,10 @@ fn set_binding(
     mut register: impl FnMut(HotKey, bool) -> Result<(), String>,
 ) -> Result<(), String> {
     value.shortcut = value.shortcut.trim().to_owned();
-    let next = value.enabled.then_some(parse_key(&value.shortcut)?);
+    let next = value
+        .enabled
+        .then(|| parse_key(&value.shortcut))
+        .transpose()?;
     let old = bindings.get(&action).copied();
     if let Some(key) = next
         && next != old
@@ -289,15 +427,72 @@ mod tests {
     use super::*;
 
     #[test]
-    fn number_row_preserves_shift_and_ignores_other_keys() {
-        let cmd = NSEventModifierFlags::Command;
-        let shifted = cmd | NSEventModifierFlags::Shift;
-        for (code, digit) in [(0x13, 2), (0x16, 6), (0x17, 5), (0x1d, 0)] {
-            assert_eq!(number_row_key(code, cmd), Some((digit, false)));
-            assert_eq!(number_row_key(code, shifted), Some((digit, true)));
+    fn recording_and_display_use_the_same_physical_positions() {
+        let qwertz = |code| match code {
+            0x06 => Some("Y".into()),
+            0x10 => Some("Z".into()),
+            _ => None,
+        };
+        for (code, recorded, displayed) in
+            [(0x06, "Alt+Z", "Option+Y"), (0x10, "Alt+Y", "Option+Z")]
+        {
+            let shortcut = recorded_shortcut(code, NSEventModifierFlags::Option).unwrap();
+            assert_eq!(shortcut, recorded);
+            assert_eq!(display_shortcut_with(&shortcut, qwertz), displayed);
         }
-        assert_eq!(number_row_key(0x00, shifted), None); // A
-        assert_eq!(number_row_key(0x18, shifted), None); // Equal
+        assert_eq!(display_shortcut_with("Cmd+KeyY", qwertz), "Command+Z");
+        assert_eq!(display_shortcut_with("Cmd+Digit7", qwertz), "Command+7");
+        assert_eq!(display_shortcut_with("Super+F24", qwertz), "Command+F24");
+    }
+
+    #[test]
+    fn recording_preserves_shift_and_requires_a_primary_modifier() {
+        use NSEventModifierFlags as Flag;
+        for (code, digit) in [(0x13, 2), (0x16, 6), (0x17, 5), (0x1d, 0)] {
+            assert_eq!(
+                recorded_shortcut(
+                    code,
+                    Flag::Control | Flag::Option | Flag::Shift | Flag::Command
+                ),
+                Some(format!("Ctrl+Alt+Shift+Super+{digit}"))
+            );
+            assert_eq!(recorded_shortcut(code, Flag::Shift), None);
+        }
+        assert_eq!(recorded_shortcut(0x18, Flag::Command), None);
+    }
+
+    #[test]
+    fn accepts_only_function_keys_the_macos_backend_can_register() {
+        let flags = NSEventModifierFlags::Option;
+        assert_eq!(recorded_shortcut(0x5a, flags).as_deref(), Some("Alt+F20"));
+        assert!(parse_key("Alt+F20").is_ok());
+        for number in 21..=24 {
+            assert!(parse_key(&format!("Alt+F{number}")).is_err());
+        }
+    }
+
+    #[test]
+    fn can_disable_a_saved_unsupported_function_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let action = Action::Selection;
+        let path = dir.path().join(action.file());
+        std::fs::write(
+            &path,
+            r#"{"version":1,"enabled":true,"shortcut":"Alt+F24"}"#,
+        )
+        .unwrap();
+        let (mut bindings, warnings) = register_bindings(dir.path(), |_| Ok(()));
+        assert_eq!(warnings.len(), 1);
+        let disabled = shortcut(false, "Alt+F24");
+        set_binding(
+            dir.path(),
+            &mut bindings,
+            action,
+            disabled.clone(),
+            |_, _| panic!("unsupported key never reached the backend"),
+        )
+        .unwrap();
+        assert_eq!(read_settings(dir.path(), action).unwrap(), disabled);
     }
 
     fn event(shortcut: &str, state: HotKeyState) -> GlobalHotKeyEvent {

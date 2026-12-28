@@ -1,6 +1,6 @@
 use super::*;
 use fanyi_core::{Model, model_api_key};
-use fanyi_platform::hotkeys::{Action, Shortcut, current_digit};
+use fanyi_platform::hotkeys::{Action, Shortcut, current_shortcut, display_shortcut};
 use gpui_component::switch::Switch;
 use gpui_component::{Disableable, Sizable, StyledExt, h_flex, input::InputEvent, v_flex};
 use std::{cell::Cell, path::Path};
@@ -43,12 +43,17 @@ pub(super) fn register(services: Services, cx: &mut App) {
                         }
                     })
                     .detach();
+                    let view = cx.weak_entity();
+                    let keyboard_layout = cx.on_keyboard_layout_change(move |cx| {
+                        let _ = view.update(cx, |_, cx| cx.notify());
+                    });
                     Settings {
                         binding: None,
                         services,
                         editor: None,
                         confirm: None,
                         message: None,
+                        _keyboard_layout: keyboard_layout,
                     }
                 });
                 cx.new(|cx| Root::new(settings, window, cx))
@@ -95,6 +100,7 @@ struct Settings {
     editor: Option<Editor>,
     confirm: Option<Confirm>,
     message: Option<Result<&'static str, String>>,
+    _keyboard_layout: Subscription,
 }
 
 impl Settings {
@@ -455,37 +461,6 @@ impl Render for Settings {
     }
 }
 
-fn shortcut(stroke: &Keystroke, digit: Option<(u8, bool)>) -> Option<String> {
-    let m = stroke.modifiers;
-    let (key, shift) = match digit {
-        Some((number, shift)) => (number.to_string(), shift),
-        None => (stroke.key.to_ascii_uppercase(), m.shift),
-    };
-    let valid = matches!(key.as_bytes(), [b'A'..=b'Z' | b'0'..=b'9'] | [b'F', b'1'..=b'9'] | [b'F', b'1', b'0'..=b'9'] | [b'F', b'2', b'0'..=b'4']);
-    if !valid || !(m.control || m.alt || m.platform) {
-        return None;
-    }
-    let mut parts = Vec::new();
-    for (active, label) in [
-        (m.control, "Ctrl"),
-        (m.alt, "Alt"),
-        (shift, "Shift"),
-        (m.platform, "Super"),
-    ] {
-        if active {
-            parts.push(label);
-        }
-    }
-    parts.push(&key);
-    Some(parts.join("+"))
-}
-
-fn display_key(key: &str) -> String {
-    key.replace("Ctrl", "Control")
-        .replace("Alt", "Option")
-        .replace("Super", "Command")
-}
-
 struct Binding {
     action: Action,
     draft: Shortcut,
@@ -530,12 +505,12 @@ impl Settings {
                 this.message = None;
                 if event.keystroke.key == "escape" {
                     binding.recording = None;
-                } else if let Some(key) = shortcut(&event.keystroke, current_digit()) {
+                } else if let Some(key) = current_shortcut() {
                     binding.draft.shortcut = key;
                     binding.recording = None;
                 } else {
                     this.message = Some(Err(
-                        "请用 Control、Option 或 Command 搭配字母、数字或功能键。".into(),
+                        "请用 Control、Option 或 Command 搭配字母、数字行键或 F1–F20。".into(),
                     ));
                 }
                 cx.notify();
@@ -581,7 +556,7 @@ impl Settings {
                     .child(div().flex_1().child(if recording {
                         "请按组合键，Esc 取消".to_string()
                     } else {
-                        display_key(&binding.draft.shortcut)
+                        display_shortcut(&binding.draft.shortcut)
                     }))
                     .child(
                         Button::new("record")
@@ -629,45 +604,5 @@ impl Settings {
                         })),
                 ),
             )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Keystroke, shortcut};
-
-    #[test]
-    fn records_shifted_digits_even_when_gpui_reports_a_symbol_without_shift() {
-        let stroke = Keystroke::parse("ctrl-alt-cmd-@").unwrap();
-        assert_eq!(
-            shortcut(&stroke, Some((2, true))).as_deref(),
-            Some("Ctrl+Alt+Shift+Super+2")
-        );
-        assert_eq!(
-            shortcut(&Keystroke::parse("cmd-2").unwrap(), Some((2, false))).as_deref(),
-            Some("Super+2")
-        );
-        assert!(shortcut(&Keystroke::parse("@").unwrap(), Some((2, true))).is_none());
-        assert!(shortcut(&stroke, None).is_none());
-    }
-
-    #[test]
-    fn records_keys_in_the_legacy_format() {
-        for (input, expected) in [
-            ("ctrl-alt-d", "Ctrl+Alt+D"),
-            ("cmd-shift-2", "Shift+Super+2"),
-            ("alt-f24", "Alt+F24"),
-            ("ctrl-alt-shift-cmd-y", "Ctrl+Alt+Shift+Super+Y"),
-        ] {
-            assert_eq!(
-                shortcut(&Keystroke::parse(input).unwrap(), None).as_deref(),
-                Some(expected)
-            );
-        }
-        for invalid in [
-            "a", "shift-x", "cmd-tab", "ctrl-f25", "alt-f0", "alt-f01", "cmd-;",
-        ] {
-            assert!(shortcut(&Keystroke::parse(invalid).unwrap(), None).is_none());
-        }
     }
 }

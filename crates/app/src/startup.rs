@@ -1,15 +1,54 @@
-use std::path::{Path, PathBuf};
+use std::{
+    fs::{self, File, OpenOptions, TryLockError},
+    path::{Path, PathBuf},
+};
 
 use fanyi_core::{Config, has_config, import_legacy_config, load_config};
 use fanyi_platform::{LegacySettings, read_legacy_settings};
 
-pub fn startup(home: &Path, isolated: Option<PathBuf>) -> Result<(PathBuf, Config), String> {
-    if let Some(dir) = isolated {
-        let config = load_config(&dir)?;
-        return Ok((dir, config));
+pub struct DataDirectoryLock {
+    file: File,
+}
+
+impl gpui::Global for DataDirectoryLock {}
+
+impl DataDirectoryLock {
+    fn acquire(dir: &Path) -> Result<Self, String> {
+        let error = |e| format!("无法锁定数据目录 {}：{e}", dir.display());
+        fs::create_dir_all(dir).map_err(error)?;
+        // Keep the lock file in place. The OS releases its lock when the process exits.
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(".instance.lock"))
+            .map_err(error)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { file }),
+            Err(TryLockError::WouldBlock) => {
+                Err("此数据目录已由另一个应用实例使用。请先退出该实例。".into())
+            }
+            Err(TryLockError::Error(e)) => Err(error(e)),
+        }
     }
-    let dir = home.join("Library/Application Support/com.fanyifanyi.app");
-    if !has_config(&dir)? {
+}
+
+impl Drop for DataDirectoryLock {
+    fn drop(&mut self) {
+        // Release immediately even if a subprocess is between fork and exec.
+        let _ = self.file.unlock();
+    }
+}
+
+pub fn startup(
+    home: &Path,
+    isolated: Option<&Path>,
+) -> Result<(PathBuf, Config, DataDirectoryLock), String> {
+    let dir = isolated
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.join("Library/Application Support/com.fanyifanyi.app"));
+    let lock = DataDirectoryLock::acquire(&dir)?;
+    if isolated.is_none() && !has_config(&dir)? {
         let webkit = home.join("Library/WebKit/com.fanyifanyi.app/WebsiteData");
         match read_legacy_settings(&webkit)? {
             Some(LegacySettings::Metadata(raw)) => import_legacy_config(&dir, Some(&raw), None)?,
@@ -18,7 +57,7 @@ pub fn startup(home: &Path, isolated: Option<PathBuf>) -> Result<(PathBuf, Confi
         };
     }
     let config = load_config(&dir)?;
-    Ok((dir, config))
+    Ok((dir, config, lock))
 }
 
 #[cfg(test)]
@@ -109,12 +148,13 @@ mod tests {
             .arg(format!("PRAGMA encoding='UTF-16le'; CREATE TABLE ItemTable(key TEXT, value BLOB); INSERT INTO ItemTable VALUES ('ai_configs', CAST('{stale}' AS BLOB)), ('ai_config_metadata_v1', CAST('{metadata}' AS BLOB));"))
             .status().unwrap().success());
         let database = fs::read(&db).unwrap();
-        let (_, mut config) = startup(&home, None).unwrap();
+        let (_, mut config, lock) = startup(&home, None).unwrap();
         assert_eq!(config.active_model_id, "two");
         assert_eq!(config.active_model().unwrap().name, "翻译 🌏");
         assert_eq!(config.translation_provider, HistoryProvider::Microsoft);
         config.set_active_model(&dir, "one").unwrap();
         config.set_provider(&dir, HistoryProvider::Ai).unwrap();
+        drop(lock);
         assert_eq!(startup(&home, None).unwrap().1, config);
         assert_eq!(api_key(&dir, "one").unwrap(), "fixture-one");
         assert_eq!(api_key(&dir, "two").unwrap(), "fixture-two");
@@ -130,12 +170,16 @@ mod tests {
         fs::write(&db, b"broken").unwrap();
         let isolated = home.join("test");
         assert_eq!(
-            startup(&home, Some(isolated.clone())).unwrap(),
-            (isolated, Config::default())
+            startup(&home, Some(&isolated)).unwrap().1,
+            Config::default()
         );
         assert!(startup(&home, None).is_err());
         let dir = home.join("Library/Application Support/com.fanyifanyi.app");
         assert!(!has_config(&dir).unwrap());
+        assert_eq!(fs::read(&db).unwrap(), b"broken");
+        for &(name, contents) in LEGACY_FILES {
+            assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), contents);
+        }
 
         fs::remove_file(&db).unwrap();
         // Use SQLite's UTF-16LE database encoding to produce a WebKit-style BLOB.
@@ -152,7 +196,7 @@ mod tests {
         assert_eq!(fs::read(&db).unwrap(), database);
         fs::remove_dir(dir.join("secrets.json")).unwrap();
 
-        let (actual_dir, mut config) = startup(&home, None).unwrap();
+        let (actual_dir, mut config, lock) = startup(&home, None).unwrap();
         assert_eq!(actual_dir, dir);
         assert_eq!(config.active_model_id, "model-2");
         assert_eq!(config.active_model().unwrap().name, "翻译");
@@ -162,8 +206,27 @@ mod tests {
         save_config(&dir, &config).unwrap();
         assert_eq!(fs::read(&db).unwrap(), database);
         fs::write(db, b"broken again").unwrap();
+        drop(lock);
         assert_eq!(startup(&home, None).unwrap().1, config);
         check_upgraded_files(&dir);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_second_start_is_blocked_before_recovering_settings_in_the_same_directory() {
+        let (home, _) = fixture("instance-lock");
+        let isolated = home.join("isolated");
+        let (dir, _, lock) = startup(&home, None).unwrap();
+        let pending = dir.join(".ai-config-v1.pending");
+        fs::write(&pending, serde_json::to_vec(&Config::default()).unwrap()).unwrap();
+
+        assert!(matches!(startup(&home, None), Err(error) if error.contains("另一个应用实例")));
+        assert!(pending.is_file());
+        assert!(startup(&home, Some(&isolated)).is_ok());
+
+        drop(lock);
+        assert_eq!(startup(&home, None).unwrap().1, Config::default());
+        assert!(!pending.exists());
         fs::remove_dir_all(home).unwrap();
     }
 }

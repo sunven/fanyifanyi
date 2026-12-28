@@ -213,7 +213,13 @@ impl Desk {
             return;
         }
         let (value, marked) = self.input.update(cx, |input, cx| {
-            (input.value(), input.marked_text_range(window, cx).is_some())
+            let marked = input.marked_text_range(window, cx).is_some();
+            let text = input.text();
+            // Cursor notifications also reach this observer. Compare the rope
+            // in place and only make a String for new, committed text.
+            let value =
+                (!marked && text != self.requests.source.as_str()).then(|| text.to_string());
+            (value, marked)
         });
         let was_composing = std::mem::replace(&mut self.composing, marked);
         if marked {
@@ -223,7 +229,7 @@ impl Desk {
             }
             return;
         }
-        if self.requests.edit(value.to_string()) || was_composing {
+        if value.is_some_and(|text| self.requests.edit(text)) || was_composing {
             self.cancel();
             self.stopped = false;
             self.error = None;
@@ -685,9 +691,6 @@ impl Render for Desk {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("找不到用户目录")?);
     let isolated = std::env::var_os("FANYIFANYI_DATA_DIR").map(PathBuf::from);
-    let (dir, config) = startup::startup(&home, isolated)?;
-    let translator = Arc::new(Translator::new()?);
-    let runtime = Arc::new(tokio::runtime::Runtime::new()?);
     Application::new()
         .with_assets(gpui_component_assets::Assets)
         .run(move |cx| {
@@ -707,70 +710,183 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     MenuItem::action("退出 fanyifanyi", Quit),
                 ],
             }]);
-            let (sender, events) = tokio::sync::mpsc::unbounded_channel();
-            let hotkeys = cx.new(|_| {
-                Hotkeys::register(&dir, move |action| {
-                    let _ = sender.send(action);
-                })
-            });
-            cx.on_app_quit({
-                let hotkeys = hotkeys.clone();
-                move |cx| {
-                    hotkeys.update(cx, |keys, _| *keys = Err("应用正在退出".into()));
-                    async {}
-                }
-            })
-            .detach();
-            let services = Services {
-                hotkeys,
-                updates: cx.new(|cx| updates::Updates::new(&dir, runtime.clone(), cx)),
-                history: Arc::new(HistoryStore::new(dir.join("history-v1.json"))),
-                dir,
-                config: cx.new(|_| config),
-                history_changed: cx.new(|_| None),
-                screenshot: Default::default(),
-                popup_window: Default::default(),
-                translator,
-                runtime,
-            };
-            popup::listen(services.clone(), events, cx);
-            settings::register(services.clone(), cx);
-            let bounds = Bounds::centered(None, size(px(800.), px(560.)), cx);
-            let result = cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(380.), px(420.))),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("fanyifanyi".into()),
-                        ..Default::default()
-                    }),
-                    app_id: Some("com.fanyifanyi.app".into()),
-                    ..Default::default()
-                },
-                |window, cx| {
-                    Theme::sync_system_appearance(Some(window), cx);
-                    let desk = cx.new(|cx| {
-                        cx.observe_window_appearance(window, |_, window, cx| {
-                            Theme::sync_system_appearance(Some(window), cx);
-                        })
-                        .detach();
-                        Desk::new(services, window, cx)
-                    });
-                    cx.new(|cx| Root::new(desk, window, cx))
-                },
-            );
-            match result {
-                Ok(main) => {
-                    residency::install(main, cx);
-                    cx.activate(true);
-                }
-                Err(error) => {
-                    eprintln!("无法打开主窗口：{error}");
-                    cx.quit();
-                }
+            if let Err(error) = start(&home, isolated.as_deref(), cx) {
+                show_startup_error(home, isolated, error, cx);
             }
         });
     Ok(())
+}
+
+fn start(
+    home: &std::path::Path,
+    isolated: Option<&std::path::Path>,
+    cx: &mut App,
+) -> Result<(), String> {
+    let (dir, config, lock) = startup::startup(home, isolated)?;
+    let translator = Arc::new(Translator::new().map_err(|error| error.to_string())?);
+    let runtime = Arc::new(tokio::runtime::Runtime::new().map_err(|error| error.to_string())?);
+    cx.set_global(lock);
+    let (sender, events) = tokio::sync::mpsc::unbounded_channel();
+    let hotkeys = cx.new(|_| {
+        Hotkeys::register(&dir, move |action| {
+            let _ = sender.send(action);
+        })
+    });
+    cx.on_app_quit({
+        let hotkeys = hotkeys.clone();
+        move |cx| {
+            hotkeys.update(cx, |keys, _| *keys = Err("应用正在退出".into()));
+            async {}
+        }
+    })
+    .detach();
+    let services = Services {
+        hotkeys,
+        updates: cx.new(|cx| updates::Updates::new(&dir, runtime.clone(), cx)),
+        history: Arc::new(HistoryStore::new(dir.join("history-v1.json"))),
+        dir,
+        config: cx.new(|_| config),
+        history_changed: cx.new(|_| None),
+        screenshot: Default::default(),
+        popup_window: Default::default(),
+        translator,
+        runtime,
+    };
+    popup::listen(services.clone(), events, cx);
+    settings::register(services.clone(), cx);
+    let bounds = Bounds::centered(None, size(px(800.), px(560.)), cx);
+    let result = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(380.), px(420.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("fanyifanyi".into()),
+                ..Default::default()
+            }),
+            app_id: Some("com.fanyifanyi.app".into()),
+            ..Default::default()
+        },
+        |window, cx| {
+            Theme::sync_system_appearance(Some(window), cx);
+            let desk = cx.new(|cx| {
+                cx.observe_window_appearance(window, |_, window, cx| {
+                    Theme::sync_system_appearance(Some(window), cx);
+                })
+                .detach();
+                Desk::new(services, window, cx)
+            });
+            cx.new(|cx| Root::new(desk, window, cx))
+        },
+    );
+    match result {
+        Ok(main) => {
+            residency::install(main, cx);
+            cx.activate(true);
+        }
+        Err(error) => {
+            eprintln!("无法打开主窗口：{error}");
+            cx.quit();
+        }
+    }
+    Ok(())
+}
+
+struct StartupError {
+    home: PathBuf,
+    isolated: Option<PathBuf>,
+    error: String,
+}
+
+impl Render for StartupError {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .size_full()
+            .overflow_hidden()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .child(div().text_lg().child("无法启动翻译翻译"))
+            .child(
+                div()
+                    .id("startup-error")
+                    .max_h(px(90.))
+                    .overflow_y_scroll()
+                    .child(self.error.clone()),
+            )
+            .child(
+                div().text_sm().child(
+                    "请退出其他正在运行的版本，再重试。如果问题仍然存在，请先备份本地数据。",
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .mt_auto()
+                    .child(
+                        Button::new("quit")
+                            .label("退出")
+                            .on_click(|_, _, cx| cx.quit()),
+                    )
+                    .child(
+                        Button::new("retry")
+                            .primary()
+                            .label("重试")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                match start(&view.home, view.isolated.as_deref(), cx) {
+                                    Ok(()) => window.remove_window(),
+                                    Err(error) => {
+                                        view.error = error;
+                                        cx.notify();
+                                    }
+                                }
+                            })),
+                    ),
+            )
+    }
+}
+
+fn show_startup_error(home: PathBuf, isolated: Option<PathBuf>, error: String, cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(500.), px(245.)), cx);
+    let result = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(bounds.size),
+            titlebar: Some(TitlebarOptions {
+                title: Some("fanyifanyi".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        |window, cx| {
+            Theme::sync_system_appearance(Some(window), cx);
+            cx.new(|cx| {
+                let error = cx.new(|_| StartupError {
+                    home,
+                    isolated,
+                    error,
+                });
+                Root::new(error, window, cx)
+            })
+        },
+    );
+    if result.is_ok() {
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        cx.activate(true);
+    } else {
+        eprintln!("无法打开启动错误窗口");
+        cx.quit();
+    }
 }
 
 #[cfg(test)]

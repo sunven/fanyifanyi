@@ -154,56 +154,185 @@ fn malformed_rows_do_not_hide_valid_dictionary_content() {
 }
 
 #[tokio::test]
-async fn model_test_uses_unsaved_draft_and_never_translation_text() {
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpListener,
-    };
+async fn model_test_rejects_an_invalid_success_response() {
     let translator = Translator::new().unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/v1/", listener.local_addr().unwrap());
+    for body in [
+        "",
+        "<html>Login</html>",
+        r#"{"choices":[{"message":{"content":" "}}]}"#,
+    ] {
+        let (url, server) = serve_ai_response("200 OK", "", body).await;
+        assert!(
+            translator
+                .test_model(&url, "draft", "draft-key")
+                .await
+                .is_err()
+        );
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn model_test_uses_unsaved_draft_and_never_translation_text() {
+    let translator = Translator::new().unwrap();
+    let (url, server) = serve_ai_response(
+        "200 OK",
+        "",
+        r#"{"choices":[{"message":{"content":"OK"}}]}"#,
+    )
+    .await;
+    let url = url.replace("127.0.0.1", "localhost");
     assert!(translator.test_model(&url, "draft", "  ").await.is_err());
-    let server = tokio::spawn(async move {
-        let (mut client, _) = listener.accept().await.unwrap();
-        let mut data = Vec::new();
-        let mut buf = [0; 1024];
-        loop {
-            let len = client.read(&mut buf).await.unwrap();
-            assert_ne!(len, 0);
-            data.extend_from_slice(&buf[..len]);
-            if data.ends_with(b"}") {
-                break;
-            }
-        }
-        let request = String::from_utf8(data).unwrap();
-        assert!(request.starts_with("POST /v1/chat/completions "));
-        assert!(request.contains("authorization: Bearer draft-key"));
-        let (_, body) = request.split_once("\r\n\r\n").unwrap();
-        let json: serde_json::Value = serde_json::from_str(body).unwrap();
-        assert_eq!(json["model"], "draft");
-        assert_eq!(json["messages"][0]["content"], "Reply with OK.");
-        assert_eq!(json["max_tokens"], 8);
-        client
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-            .await
-            .unwrap();
-    });
     translator
         .test_model(&url, "draft", " draft-key ")
         .await
         .unwrap();
-    server.await.unwrap();
+    let request = server.await.unwrap();
+    assert!(request.starts_with("POST /v1/chat/completions "));
+    assert!(request.contains("authorization: Bearer draft-key"));
+    let (_, body) = request.split_once("\r\n\r\n").unwrap();
+    let json: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({"model": "draft", "messages": [{"role": "user", "content": "Reply with OK."}]})
+    );
+}
+
+#[tokio::test]
+async fn ai_translation_rejects_truncation_and_accepts_a_missing_finish_reason() {
+    let translator = Translator::new().unwrap();
+    let mut config = crate::Config::default();
+    let timestamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "fanyi-ai-translation-{}-{timestamp}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let mut results = Vec::new();
+    for body in [
+        r#"{"choices":[{"finish_reason":"length","message":{"content":"不完整"}}]}"#,
+        r#"{"choices":[{"message":{"content":"你好。"}}]}"#,
+        r#"{"choices":[{"finish_reason":"stop","message":{"content":"你好。"}}]}"#,
+    ] {
+        let (url, server) = serve_ai_response("200 OK", "", body).await;
+        let model = Model {
+            base_url: url,
+            ..config.models[0].clone()
+        };
+        config.save_model(&dir, model.clone(), "test-key").unwrap();
+        results.push(
+            translator
+                .translate(
+                    &dir,
+                    HistoryProvider::Ai,
+                    Some(&model),
+                    "Hello.",
+                    HistoryKind::Desk,
+                )
+                .await,
+        );
+        server.await.unwrap();
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(results[0].as_ref().unwrap_err().contains("截断"));
+    assert_eq!(results[1].as_deref(), Ok("你好。"));
+    assert_eq!(results[2].as_deref(), Ok("你好。"));
+}
+
+async fn serve_ai_response(
+    status: &str,
+    headers: &str,
+    body: &str,
+) -> (String, tokio::task::JoinHandle<String>) {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/", listener.local_addr().unwrap());
+    let response = format!(
+        "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let server = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut data = Vec::new();
+            let mut buf = [0; 1024];
+            loop {
+                let len = client.read(&mut buf).await.unwrap();
+                assert_ne!(len, 0);
+                data.extend_from_slice(&buf[..len]);
+                if let Some((headers, body)) = std::str::from_utf8(&data)
+                    .ok()
+                    .and_then(|request| request.split_once("\r\n\r\n"))
+                {
+                    let size = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= size {
+                        break;
+                    }
+                }
+            }
+            client.write_all(response.as_bytes()).await.unwrap();
+            String::from_utf8(data).unwrap()
+        })
+        .await
+        .expect("mock server did not receive and answer the request within five seconds")
+    });
+    (url, server)
 }
 
 #[test]
 fn ai_endpoint_accepts_legacy_full_urls_and_validates_required_fields() {
     for suffix in ["", "/", "/chat/completions", "/Chat/Completions/"] {
         assert_eq!(
-            ai_endpoint(&format!(" https://example.test/v1{suffix} "), "mock", "key").unwrap(),
+            ai_endpoint(&format!(" https://example.test/v1{suffix} "), "mock", "key")
+                .unwrap()
+                .as_str(),
             "https://example.test/v1/chat/completions"
         );
     }
     assert!(ai_endpoint("file:///local", "mock", "key").is_err());
     assert!(ai_endpoint("http://localhost", " ", "key").is_err());
     assert!(ai_endpoint("http://localhost", "mock", " ").is_err());
+}
+
+#[test]
+fn plaintext_ai_endpoints_are_only_allowed_for_loopback() {
+    for host in ["localhost", "127.0.0.1", "127.0.0.10", "[::1]"] {
+        assert!(ai_endpoint(&format!("http://{host}:8443/v1"), "mock", "key").is_ok());
+    }
+    for host in ["localhost.example.test", "192.168.1.1", "[2001:db8::1]"] {
+        assert!(ai_endpoint(&format!("http://{host}/v1"), "mock", "key").is_err());
+    }
+    assert!(ai_endpoint("http://localhost@example.test/v1", "mock", "key").is_err());
+}
+
+#[tokio::test]
+async fn loopback_ai_redirect_cannot_forward_the_request_to_another_origin() {
+    let translator = Translator::new().unwrap();
+    let (target_url, target) = serve_ai_response(
+        "200 OK",
+        "",
+        r#"{"choices":[{"message":{"content":"OK"}}]}"#,
+    )
+    .await;
+    let (url, source) = serve_ai_response(
+        "307 Temporary Redirect",
+        &format!("Location: {target_url}\r\n"),
+        "",
+    )
+    .await;
+    let result = translator.test_model(&url, "draft", "test-key").await;
+    source.await.unwrap();
+    assert!(result.is_err());
+    assert!(!target.is_finished());
+    target.abort();
 }

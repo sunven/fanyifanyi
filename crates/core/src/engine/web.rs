@@ -69,11 +69,6 @@ impl WebTranslator {
             let rate_limited = response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS;
             if rate_limited && retry_index < GOOGLE_MAX_RATE_LIMIT_RETRIES {
                 let delay = google_rate_limit_delay(response.headers(), retry_index);
-                log::warn!(
-                    "Google 翻译触发限流，{} 秒后进行第 {} 次重试",
-                    delay.as_secs(),
-                    retry_index + 1
-                );
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
