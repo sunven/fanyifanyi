@@ -1,3 +1,4 @@
+mod dictionary;
 mod history;
 mod popup;
 mod region;
@@ -327,7 +328,7 @@ impl Desk {
             .unwrap_or_else(|| self.services.config.read(cx).translation_provider.clone())
     }
 
-    fn pane(&self, pane: Pane, compact: bool, cx: &Context<Self>) -> Div {
+    fn pane(&self, pane: Pane, compact: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let (label, id) = match pane {
             Pane::Source if self.requests.mode == Mode::Dictionary => ("单词", "copy-source"),
             Pane::Source => ("原文", "copy-source"),
@@ -350,6 +351,24 @@ impl Desk {
             }));
         let source = matches!(pane, Pane::Source);
         let state = if source { &self.input } else { &self.output };
+        let reading = (!source && self.requests.mode == Mode::Dictionary)
+            .then(|| {
+                self.requests.result().and_then(|text| {
+                    dictionary::render(self.requests.source.trim(), text, window, cx)
+                })
+            })
+            .flatten();
+        let content = match reading {
+            Some(reading) => reading.into_any_element(),
+            None => Input::new(state)
+                .h_full()
+                .appearance(false)
+                .p_0()
+                .text_size(px(17.))
+                .line_height(px(28.))
+                .disabled(!source)
+                .into_any_element(),
+        };
         v_flex()
             .size_full()
             .p_5()
@@ -368,17 +387,7 @@ impl Desk {
                     )
                     .child(copy),
             )
-            .child(
-                div().flex_1().min_h_0().child(
-                    Input::new(state)
-                        .h_full()
-                        .appearance(false)
-                        .p_0()
-                        .text_size(px(17.))
-                        .line_height(px(28.))
-                        .disabled(!source),
-                ),
-            )
+            .child(div().flex_1().min_h_0().min_w_0().child(content))
     }
 
     fn providers(&self, cx: &Context<Self>) -> Div {
@@ -663,6 +672,13 @@ impl Render for Desk {
             Ok(keys) => keys.warnings.as_slice(),
             Err(error) => std::slice::from_ref(error),
         };
+        let errors = self
+            .error
+            .iter()
+            .chain(self.services.history_changed.read(cx).iter())
+            .chain(warnings.iter())
+            .map(|error| div().py_1().child(error.clone()))
+            .collect::<Vec<_>>();
         let width = window.viewport_size().width;
         let narrow = width < ui::TWO_PANES;
         let history_only = self.sidebar.is_some() && narrow;
@@ -709,7 +725,7 @@ impl Render for Desk {
                                 } else {
                                     panel.size_range(px(160.)..Pixels::MAX)
                                 };
-                                panel.child(self.pane(pane, stacked, cx))
+                                panel.child(self.pane(pane, stacked, window, cx))
                             }),
                         )))
                     }),
@@ -722,13 +738,7 @@ impl Render for Desk {
                     .text_sm()
                     .text_color(cx.theme().danger)
                     .px_4()
-                    .children(
-                        self.error
-                            .iter()
-                            .chain(self.services.history_changed.read(cx).iter())
-                            .chain(warnings.iter())
-                            .map(|error| div().py_1().child(error.clone())),
-                    ),
+                    .children(errors),
             )
             .when(!history_only || self.requests.active.is_some(), |desk| {
                 desk.child(self.footer(narrow, cx))
