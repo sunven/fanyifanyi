@@ -4,6 +4,14 @@
 
 在[构建环境](../README.md)中从仓库根目录运行 `./scripts/bundle-gpui.sh`。脚本构建 arm64 发布版，以 ad-hoc 方式签署并检查应用，生成 `fanyifanyi.app`、`fanyifanyi_<版本>_aarch64.dmg` 和 `fanyifanyi.app.tar.gz`。调试包使用 `cargo build --locked -p fanyifanyi` 后接 `./scripts/bundle-gpui.sh --debug`。
 
+发布版使用 `opt-level = "z"` 优化体积，并在链接时裁剪符号。保留默认的并行代码生成和 panic 展开策略。
+
+## CI 构建与缓存
+
+master 推送和 `v*` 标签都会执行格式检查、离线回归测试、Clippy 和打包。只有标签构建才会读取更新签名凭据、验收签名更新包并发布 Release。
+
+测试、Clippy、打包和签名包验收统一使用 release profile 与 `aarch64-apple-darwin` 目标，复用同一套依赖。master 构建保存 Rust 缓存，后续标签构建从默认分支恢复；标签之间的缓存不能互相复用。首次构建或 Rust 工具链变化时仍可能完整编译依赖。发布前先让对应的 master 构建完成，可提高缓存命中机会。
+
 ## 准备版本
 
 1. 在 `CHANGELOG.md` 顶部手写新条目，标题沿用 `## [版本号] - 日期` 格式。签名脚本将该条目的正文放入更新提示，没有条目时说明为空。
@@ -22,7 +30,7 @@
 ```sh
 export BUNDLE_DIR="$PWD/target/aarch64-apple-darwin/release/bundle"
 ./scripts/sign-update.sh "$BUNDLE_DIR"
-cargo test --locked -p fanyifanyi -- --ignored --exact updater::tests::signed_release
+cargo test --locked --release --target aarch64-apple-darwin -p fanyifanyi -- --ignored --exact updater::tests::signed_release
 ```
 
 签名脚本从压缩包读取版本，检查标签，签名并用公钥复核，生成 `fanyifanyi.app.tar.gz.sig` 和 `latest.json`。客户端测试检查 `darwin-aarch64` 的下载地址、版本、签名、临时安装与损坏包拒绝。通过后，工作流将 DMG、更新压缩包、签名和清单发布到同一个 GitHub Release。

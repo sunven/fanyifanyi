@@ -9,3 +9,8 @@ rust-version = "1.94"
 
 [profile.dev]
 debug = 0
+
+[profile.release]
+# Keep release builds small without adding cross-crate LTO link time.
+opt-level = "z"
+strip = "symbols"

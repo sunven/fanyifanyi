@@ -1,7 +1,8 @@
-name: Release
+name: Build and Release
 
 on:
   push:
+    branches: [master]
     tags: ['v*']
 
 permissions:
@@ -11,6 +12,7 @@ jobs:
   macos:
     runs-on: macos-latest
     env:
+      CARGO_BUILD_TARGET: aarch64-apple-darwin
       BUNDLE_DIR: target/aarch64-apple-darwin/release/bundle
     steps:
       - uses: actions/checkout@v4
@@ -21,25 +23,36 @@ jobs:
           targets: aarch64-apple-darwin
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-arm64-release
+          # A new release tag cannot restore another tag's cache.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Verify version and run offline regression tests
         run: |
           package=$(cargo pkgid --locked -p fanyifanyi)
-          [[ "$GITHUB_REF_NAME" == "v${package##*@}" ]]
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v${package##*@}" ]]; then
+            echo "标签 $GITHUB_REF_NAME 与 Cargo 版本 ${package##*@} 不匹配" >&2
+            exit 1
+          fi
           cargo fmt --all -- --check
-          cargo test --locked --workspace
-          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --release --workspace
+          cargo clippy --locked --release --workspace --all-targets --no-deps -- -D warnings
       - name: Build Apple Silicon app, DMG and update archive
         run: ./scripts/bundle-gpui.sh
       - name: Install update signing tool
+        if: startsWith(github.ref, 'refs/tags/')
         run: brew list --versions minisign >/dev/null || brew install minisign
       - name: Sign and verify update archive
+        if: startsWith(github.ref, 'refs/tags/')
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: ./scripts/sign-update.sh "$BUNDLE_DIR"
       - name: Check the release with the app's updater
-        run: BUNDLE_DIR="$PWD/$BUNDLE_DIR" cargo test --locked -p fanyifanyi -- --ignored --exact updater::tests::signed_release
+        if: startsWith(github.ref, 'refs/tags/')
+        run: BUNDLE_DIR="$PWD/$BUNDLE_DIR" cargo test --locked --release -p fanyifanyi -- --ignored --exact updater::tests::signed_release
       - name: Publish release with all assets
+        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
