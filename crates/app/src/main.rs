@@ -29,7 +29,7 @@ use gpui_component::{
 };
 use request::{Mode, Requests};
 
-actions!(fanyi, [Submit, Quit, OpenSettings]);
+actions!(fanyi, [Submit, Quit, OpenSettings, ShowMainWindow]);
 
 struct AbortRequest(tokio::task::AbortHandle);
 
@@ -740,29 +740,31 @@ impl Render for Desk {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("找不到用户目录")?);
     let isolated = std::env::var_os("FANYIFANYI_DATA_DIR").map(PathBuf::from);
-    Application::new()
-        .with_assets(gpui_component_assets::Assets)
-        .run(move |cx| {
-            gpui_component::init(cx);
-            gpui_component::set_locale("zh-CN");
-            cx.bind_keys([
-                KeyBinding::new("cmd-enter", Submit, Some("Desk > Input")),
-                KeyBinding::new("cmd-,", OpenSettings, None),
-                KeyBinding::new("cmd-q", Quit, None),
-            ]);
-            cx.on_action(|_: &Quit, cx| cx.quit());
-            cx.set_menus(vec![Menu {
-                name: "fanyifanyi".into(),
-                items: vec![
-                    MenuItem::action("设置…", OpenSettings),
-                    MenuItem::separator(),
-                    MenuItem::action("退出 fanyifanyi", Quit),
-                ],
-            }]);
-            if let Err(error) = start(&home, isolated.as_deref(), cx) {
-                show_startup_error(home, isolated, error, cx);
-            }
-        });
+    let app = Application::new().with_assets(gpui_component_assets::Assets);
+    app.on_reopen(residency::show_main);
+    app.run(move |cx| {
+        gpui_component::init(cx);
+        gpui_component::set_locale("zh-CN");
+        cx.bind_keys([
+            KeyBinding::new("cmd-enter", Submit, Some("Desk > Input")),
+            KeyBinding::new("cmd-,", OpenSettings, None),
+            KeyBinding::new("cmd-q", Quit, None),
+        ]);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &ShowMainWindow, cx| residency::show_main(cx));
+        cx.set_menus(vec![Menu {
+            name: "fanyifanyi".into(),
+            items: vec![
+                MenuItem::action("显示主窗口", ShowMainWindow),
+                MenuItem::action("设置…", OpenSettings),
+                MenuItem::separator(),
+                MenuItem::action("退出 fanyifanyi", Quit),
+            ],
+        }]);
+        if let Err(error) = start(&home, isolated.as_deref(), cx) {
+            show_startup_error(home, isolated, error, cx);
+        }
+    });
     Ok(())
 }
 

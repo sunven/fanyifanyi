@@ -2,11 +2,12 @@ pub mod hotkeys;
 pub mod install;
 mod screen;
 pub mod selection;
-pub mod tray;
 mod webkit;
+mod window;
 
 pub use screen::{Capture, Display, ScreenRect, capture, display, popup_position};
 pub use webkit::{LegacySettings, read_legacy_settings};
+pub use window::hide_window;
 
 pub fn local_timestamp(milliseconds: u64) -> String {
     use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle};
