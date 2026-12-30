@@ -1,5 +1,4 @@
-use super::{AbortRequest, HistoryKind, Services, engine_label, history_engine, screenshot, ui};
-use fanyi_core::{Config, HistoryProvider, Model};
+use super::{Services, screenshot, ui};
 use fanyi_platform::{Capture, ScreenRect};
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -8,7 +7,6 @@ use gpui_component::{
     h_flex,
     menu::{DropdownMenu, PopupMenuItem},
 };
-use std::sync::Arc;
 
 const MIN: Pixels = px(8.);
 const TOOLBAR_HEIGHT: Pixels = px(44.);
@@ -34,50 +32,6 @@ fn surface(cx: &App) -> Div {
         .border_color(cx.theme().border)
         .text_color(cx.theme().foreground)
         .text_sm()
-}
-
-type Target = (HistoryProvider, Option<Model>);
-
-fn retry_engines(config: &Config) -> impl Iterator<Item = Target> {
-    [
-        (HistoryProvider::Google, None),
-        (HistoryProvider::Microsoft, None),
-    ]
-    .into_iter()
-    .chain(
-        config
-            .models
-            .iter()
-            .cloned()
-            .map(|model| (HistoryProvider::Ai, Some(model))),
-    )
-}
-
-fn target_label((provider, model): &Target) -> &str {
-    model
-        .as_ref()
-        .map_or_else(|| engine_label(provider), |model| &model.name)
-}
-
-fn prepare_selection<T>(
-    config: &Config,
-    rect: ScreenRect,
-    cached: Option<(ScreenRect, T, String)>,
-    retry: Option<Target>,
-) -> (Option<(T, String)>, Target) {
-    let cached = cached
-        .filter(|(r, _, _)| *r == rect)
-        .map(|(_, crop, text)| (crop, text));
-    if let Some(target) = retry.filter(|_| cached.is_some()) {
-        return (cached, target);
-    }
-    let provider = config.translation_provider.clone();
-    let model = if provider == HistoryProvider::Ai {
-        config.active_model().cloned()
-    } else {
-        None
-    };
-    (cached, (provider, model))
 }
 
 fn crop_rect(rect: Bounds<Pixels>) -> Option<ScreenRect> {
@@ -190,18 +144,17 @@ pub(super) fn select(
     cx.open_window(options, |window, cx| {
         let focus = cx.focus_handle();
         window.focus(&focus);
-        let view = cx.new(|cx| Region {
-            focus,
-            frame: bounds.bottom_right(),
-            capture: Arc::new(capture),
-            images: RetainAllImageCache::new(cx),
-            drag: None,
-            selection: None,
-            services,
-            running: None,
-            cached: None,
-            retry: None,
-            status: None,
+        let session = cx.new(|cx| screenshot::Selection::new(capture, services, window, cx));
+        let view = cx.new(|cx| {
+            cx.observe(&session, |_, _, cx| cx.notify()).detach();
+            Region {
+                focus,
+                frame: bounds.bottom_right(),
+                session,
+                images: RetainAllImageCache::new(cx),
+                drag: None,
+                selection: None,
+            }
         });
         cx.new(|cx| Root::new(view, window, cx))
     })
@@ -211,117 +164,27 @@ pub(super) fn select(
 struct Region {
     focus: FocusHandle,
     frame: Point<Pixels>,
-    capture: Arc<Capture>,
+    session: Entity<screenshot::Selection>,
     images: Entity<RetainAllImageCache>,
     drag: Option<Drag>,
     selection: Option<Bounds<Pixels>>,
-    services: Services,
-    running: Option<Task<()>>,
-    status: Option<String>,
-    cached: Option<(ScreenRect, Arc<Capture>, String)>,
-    retry: Option<Target>,
 }
 
 impl Region {
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running.is_some() || self.drag.is_some() {
+        if self.drag.is_some() {
             return;
         }
         let Some(rect) = self.selection.and_then(crop_rect) else {
             return;
         };
-        let capture = self.capture.clone();
-        let services = self.services.clone();
-        let (cached, retry) = prepare_selection(
-            services.config.read(cx),
-            rect,
-            self.cached.take(),
-            self.retry.take(),
-        );
-        let (provider, model) = retry.clone();
-        let engine = history_engine(provider.clone(), model.as_ref());
-        self.status = Some(
-            if cached.is_some() {
-                "正在翻译…"
-            } else {
-                "正在本机识别英文…"
-            }
-            .into(),
-        );
-        self.running = Some(cx.spawn_in(window, async move |view, cx| {
-            let recognized = cx
-                .background_executor()
-                .spawn(async move {
-                    if let Some(pair) = cached {
-                        return Ok(pair);
-                    }
-                    let crop = capture.crop(rect)?;
-                    let text = crop.recognize()?;
-                    Ok::<_, String>((Arc::new(crop), text))
-                })
-                .await;
-            let (crop, text) = match recognized {
-                Ok(pair) => pair,
-                Err(e) => {
-                    let _ = view.update(cx, |this, cx| this.failed(e, cx));
-                    return;
-                }
-            };
-            if view
-                .update(cx, |this, cx| {
-                    this.cached = Some((rect, crop.clone(), text.clone()));
-                    this.status = Some("正在翻译…".into());
-                    cx.notify();
-                })
-                .is_err()
-            {
-                return;
-            }
-            let translator = services.translator.clone();
-            let dir = services.dir.clone();
-            let source = text.clone();
-            let task = services.runtime.spawn(async move {
-                translator
-                    .translate(
-                        &dir,
-                        provider,
-                        model.as_ref(),
-                        &source,
-                        HistoryKind::Screenshot,
-                    )
-                    .await
-            });
-            let _abort = AbortRequest(task.abort_handle());
-            let result = task
-                .await
-                .unwrap_or_else(|e| Err(format!("翻译未完成：{e}")));
-            let _ = cx.update(|window, cx| {
-                view.update(cx, |this, cx| {
-                    let translation = match result {
-                        Ok(text) => text,
-                        Err(e) => {
-                            this.failed(format!("{}：{e}", target_label(&retry)), cx);
-                            this.retry = Some(retry);
-                            return;
-                        }
-                    };
-                    if let Err(e) = screenshot::open(Some(crop), translation.clone(), cx) {
-                        this.retry = Some(retry);
-                        this.failed(e, cx);
-                        return;
-                    }
-                    services.record(HistoryKind::Screenshot, text, translation, engine, cx);
-                    window.remove_window();
-                })
-            });
-        }));
-        cx.notify();
+        self.session
+            .update(cx, |session, cx| session.submit(rect, window, cx));
     }
 
-    fn failed(&mut self, error: String, cx: &mut Context<Self>) {
-        self.running = None;
-        self.status = Some(format!("{error} · 重新框选或按回车重试"));
-        cx.notify();
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.session
+            .update(cx, |session, cx| session.cancel(window, cx));
     }
 
     fn finish(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -332,7 +195,7 @@ impl Region {
     }
 
     fn toolbar(&self, rect: Bounds<Pixels>, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let can_retry = self.retry.is_some() && self.running.is_none();
+        let can_retry = self.session.read(cx).status().can_retry;
         let bar = surface(cx)
             .h(TOOLBAR_HEIGHT)
             .px_2()
@@ -345,11 +208,11 @@ impl Region {
                     .ghost()
                     .label("取消")
                     .child(ui::keycap("Esc", cx))
-                    .on_click(|_, window, _| window.remove_window()),
+                    .on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx))),
             )
             .when(can_retry, |bar| {
                 let view = cx.weak_entity();
-                let config = self.services.config.clone();
+                let session = self.session.downgrade();
                 let focus = self.focus.clone();
                 bar.child(
                     Button::new("retry-engine")
@@ -358,18 +221,23 @@ impl Region {
                         .label("换引擎重试")
                         .dropdown_caret(true)
                         .dropdown_menu_with_anchor(Corner::BottomRight, move |mut menu, _, cx| {
-                            for target in retry_engines(config.read(cx)) {
-                                let label = target_label(&target).to_owned();
+                            let choices = session
+                                .upgrade()
+                                .map(|session| session.read(cx).retry_targets(cx))
+                                .unwrap_or_default();
+                            for target in choices {
+                                let label = screenshot::target_label(&target).to_owned();
                                 let view = view.clone();
                                 menu = menu.item(PopupMenuItem::new(label).on_click(
                                     move |_, window, cx| {
                                         let _ = view.update(cx, |this, cx| {
                                             if this.selection == Some(rect)
-                                                && this.running.is_none()
-                                                && this.retry.is_some()
+                                                && this.drag.is_none()
+                                                && let Some(crop) = crop_rect(rect)
                                             {
-                                                this.retry = Some(target.clone());
-                                                this.submit(window, cx);
+                                                this.session.update(cx, |session, cx| {
+                                                    session.retry(crop, target.clone(), window, cx);
+                                                });
                                             }
                                         });
                                     },
@@ -381,7 +249,7 @@ impl Region {
                         }),
                 )
             })
-            .when(self.running.is_none(), |bar| {
+            .when(!self.session.read(cx).status().running, |bar| {
                 bar.child(
                     ui::primary("translate", if can_retry { "重试" } else { "翻译" }, cx)
                         .small()
@@ -406,6 +274,10 @@ impl Render for Region {
             .cursor();
         let rect = self.selection.unwrap_or_default();
         let frame = self.frame;
+        let status = self.session.read(cx).status();
+        let running = status.running;
+        let status_text = status.text.map(str::to_owned);
+        let capture_path = self.session.read(cx).capture().path.clone();
         let shade = |x, y, w, h| {
             div()
                 .absolute()
@@ -422,7 +294,7 @@ impl Render for Region {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
-                    "escape" => window.remove_window(),
+                    "escape" => this.cancel(window, cx),
                     "enter" => this.submit(window, cx),
                     _ => return,
                 }
@@ -431,11 +303,12 @@ impl Render for Region {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                    if this.running.is_some() {
+                    if !this
+                        .session
+                        .update(cx, |session, cx| session.selection_changed(cx))
+                    {
                         return;
                     }
-                    this.status = None;
-                    this.retry = None;
                     let drag = Drag::begin(this.selection, e.position);
                     this.drag = Some(drag);
                     this.selection = drag.original;
@@ -453,7 +326,7 @@ impl Render for Region {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::finish))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish))
             .child(
-                img(self.capture.path.clone())
+                img(capture_path)
                     .image_cache(&self.images)
                     .size_full()
                     .object_fit(ObjectFit::Fill)
@@ -490,7 +363,7 @@ impl Render for Region {
                         .border_color(white()),
                 )
             })
-            .when_some(self.status.clone(), |panel, status| {
+            .when_some(status_text, |panel, status| {
                 let bar_above_center = toolbar_origin(rect, frame).y < frame.y / 2.;
                 panel.child(
                     surface(cx)
@@ -506,9 +379,7 @@ impl Render for Region {
                         .max_w(frame.x - px(64.))
                         .px_3()
                         .py_2()
-                        .when(self.running.is_none(), |hint| {
-                            hint.text_color(cx.theme().danger)
-                        })
+                        .when(!running, |hint| hint.text_color(cx.theme().danger))
                         .child(status),
                 )
             })
@@ -533,8 +404,7 @@ impl Render for Region {
 }
 #[cfg(test)]
 mod tests {
-    use super::{Drag, ScreenRect, crop_rect, history_engine, prepare_selection, retry_engines};
-    use fanyi_core::{Config, HistoryProvider};
+    use super::{Drag, ScreenRect, crop_rect};
     use gpui::{Bounds, Pixels, Point, point, px};
 
     fn p(x: f32, y: f32) -> Point<Pixels> {
@@ -550,58 +420,6 @@ mod tests {
         assert_eq!(super::toolbar_origin(top, frame), p(20., 20.));
         assert_eq!(super::toolbar_origin(bottom, frame), p(792., 488.));
         assert_eq!(super::toolbar_origin(full, frame), p(792., 8.));
-    }
-
-    #[test]
-    fn retrying_with_another_engine_keeps_the_default_and_records_the_selected_model() {
-        let mut config = Config::default();
-        let mut second = config.models[0].clone();
-        second.id = "alternate".into();
-        second.name = "备用模型".into();
-        config.models.push(second.clone());
-        let targets: Vec<_> = retry_engines(&config).collect();
-        assert_eq!(targets.len(), 4);
-        assert_eq!(targets[0], (HistoryProvider::Google, None));
-        assert_eq!(targets[1], (HistoryProvider::Microsoft, None));
-        let rect = crop_rect(Bounds::from_corners(p(10., 10.), p(50., 40.))).unwrap();
-        let cache = (rect, (), "recognized".to_string());
-        let (cached, (provider, model)) =
-            prepare_selection(&config, rect, Some(cache.clone()), Some(targets[3].clone()));
-        assert_eq!(cached, Some(((), "recognized".to_string())));
-        assert_eq!(model.as_ref(), Some(&second));
-        let engine = history_engine(provider, model.as_ref());
-        assert_eq!(engine.provider, HistoryProvider::Ai);
-        assert_eq!(engine.model_id, Some(second.id));
-        assert_eq!(engine.model_name, Some(second.name));
-        assert_eq!(
-            prepare_selection(
-                &config,
-                ScreenRect { x: 20., ..rect },
-                Some(cache),
-                Some(targets[3].clone())
-            ),
-            (None, (HistoryProvider::Google, None))
-        );
-        assert_eq!(config.active_model_id, "default-1");
-    }
-
-    #[test]
-    fn a_web_retry_never_uses_the_default_ai_model() {
-        let config = Config {
-            translation_provider: HistoryProvider::Ai,
-            ..Config::default()
-        };
-        let microsoft = (HistoryProvider::Microsoft, None);
-        let rect = crop_rect(Bounds::from_corners(p(10., 10.), p(50., 40.))).unwrap();
-        let cached = Some((rect, (), "recognized".to_string()));
-        assert_eq!(
-            prepare_selection(&config, rect, cached.clone(), Some(microsoft.clone())).1,
-            microsoft
-        );
-        assert_eq!(
-            prepare_selection(&config, rect, cached, None).1,
-            (HistoryProvider::Ai, config.active_model().cloned())
-        );
     }
 
     #[test]

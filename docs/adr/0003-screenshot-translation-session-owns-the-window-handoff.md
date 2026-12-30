@@ -1,5 +1,21 @@
 # The Screenshot Translation session owns the window handoff
 
+## GPUI migration
+
+The lifetime and handoff decisions below still apply after ADR-0007 and ADR-0008.
+GPUI passes the capture and text directly in Rust; query fields, local storage,
+JavaScript cancellation, hidden-child readiness and the native ownership registry
+describe the earlier Tauri implementation. `Capture` now owns a private temporary
+directory, shared with the reader through `Arc`. The screenshot module calls GPUI
+windows directly, without a separate window seam. Successful reader creation is
+followed by history scheduling and selection closure in the same synchronous update;
+failure retains the selection for retry. Cancellation invalidates pending results,
+while native OCR may finish using its own capture reference. Closing the main
+window now hides or minimizes it and keeps screenshot windows and tasks alive;
+the old close-all behavior below does not apply to GPUI.
+
+## Original decision
+
 Screenshot Translation keeps two handoffs: the selection window receives the capture through query fields, and the Translation Overlay receives its text, capture reference, and selection bounds through one-time local storage. Both stay inside the session module. Callers start a capture, reveal the selection window, submit a CSS rectangle, cancel, discard the capture, or read the overlay content or prepare its measured layout. They do not see scale, physical size, logical origin, storage keys, or label prefixes. They do not show, focus, or destroy the selection window.
 
 The rectangle operation turns that CSS rectangle into a physical image region, asks the OCR adapter for text, runs Screenshot Translation, creates the Translation Overlay hidden, and waits for the child to measure its content and report readiness before showing and focusing it. The overlay keeps readable selection bounds or expands within the monitor work area. On success the session transfers capture ownership to the overlay before destroying the selection window. On failure it leaves the selection window up and lets the failure through. The session does not choose the words for that failure. Vision's Y-axis flip stays in the OCR adapter, on the screenshot-to-text seam from ADR-0001. A change to how a selection becomes an overlay has one locality.

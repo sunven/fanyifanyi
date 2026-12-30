@@ -47,7 +47,7 @@ struct Services {
     updates: Entity<updates::Updates>,
     hotkeys: Entity<Result<Hotkeys, String>>,
     history_changed: Entity<Option<String>>,
-    screenshot: std::rc::Rc<std::cell::Cell<screenshot::Session>>,
+    screenshot: std::rc::Rc<std::cell::Cell<screenshot::Activity>>,
     popup_window: std::rc::Rc<std::cell::Cell<Option<WindowHandle<Root>>>>,
     history: Arc<HistoryStore>,
     translator: Arc<Translator>,

@@ -2,6 +2,11 @@ use super::*;
 use fanyi_platform::{Capture, ScreenRect};
 use gpui_component::{h_flex, v_flex};
 
+mod session;
+
+use session::{Attempt, Lifecycle, Status, retry_engines};
+pub(super) use session::{Target, target_label};
+
 const HEADER_HEIGHT: Pixels = px(44.);
 const BODY_X: Pixels = px(16.);
 const BODY_Y: Pixels = px(12.);
@@ -9,14 +14,22 @@ const FONT_SIZE: Pixels = px(16.);
 const LINE_HEIGHT: Pixels = px(24.);
 
 #[derive(Clone, Copy, Default)]
-pub(super) enum Session {
+pub(super) enum Activity<H = WindowHandle<Root>> {
     #[default]
     Idle,
     Capturing,
-    Selecting(WindowHandle<Root>),
+    Selecting(H),
 }
 
-impl Session {
+impl<H: PartialEq> Activity<H> {
+    fn release(&mut self, owner: H) {
+        if matches!(self, Self::Selecting(current) if *current == owner) {
+            *self = Self::Idle;
+        }
+    }
+}
+
+impl Activity {
     pub(super) fn focus_if_active(self, cx: &mut impl AppContext) -> bool {
         match self {
             Self::Idle => false,
@@ -33,7 +46,7 @@ pub(super) fn start(services: Services, cx: &mut App) {
     if session.get().focus_if_active(cx) {
         return;
     }
-    session.set(Session::Capturing);
+    session.set(Activity::Capturing);
     popup::close(&services, cx);
     let display = fanyi_platform::display();
     // GPUI queues the native window close on the foreground executor.
@@ -44,9 +57,9 @@ pub(super) fn start(services: Services, cx: &mut App) {
             .await;
         let _ = cx.update(|cx| {
             match capture.and_then(|capture| region::select(capture, services, cx)) {
-                Ok(handle) => session.set(Session::Selecting(handle)),
+                Ok(handle) => session.set(Activity::Selecting(handle)),
                 Err(error) => {
-                    session.set(Session::Idle);
+                    session.set(Activity::Idle);
                     if let Err(e) = open(None, error, cx) {
                         eprintln!("{e}");
                     }
@@ -55,6 +68,188 @@ pub(super) fn start(services: Services, cx: &mut App) {
         });
     })
     .detach();
+}
+
+pub(super) struct Selection {
+    lifecycle: Lifecycle<Arc<Capture>>,
+    services: Services,
+}
+
+impl Selection {
+    pub(super) fn new(
+        capture: Capture,
+        services: Services,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let activity = services.screenshot.clone();
+        let owner = WindowHandle::<Root>::new(window.window_handle().window_id());
+        cx.on_release(move |this, _| {
+            this.lifecycle.cancel(&mut (), |_| {});
+            let mut current = activity.get();
+            current.release(owner);
+            activity.set(current);
+        })
+        .detach();
+        Self {
+            lifecycle: Lifecycle::new(Arc::new(capture)),
+            services,
+        }
+    }
+
+    pub(super) fn capture(&self) -> &Arc<Capture> {
+        self.lifecycle.capture()
+    }
+
+    pub(super) fn status(&self) -> Status<'_> {
+        self.lifecycle.status()
+    }
+
+    pub(super) fn retry_targets(&self, cx: &App) -> Vec<Target> {
+        retry_engines(self.services.config.read(cx)).collect()
+    }
+
+    pub(super) fn selection_changed(&mut self, cx: &mut Context<Self>) -> bool {
+        let allowed = self.lifecycle.selection_changed();
+        if allowed {
+            cx.notify();
+        }
+        allowed
+    }
+
+    pub(super) fn submit(&mut self, rect: ScreenRect, window: &mut Window, cx: &mut Context<Self>) {
+        self.start(rect, None, window, cx);
+    }
+
+    pub(super) fn retry(
+        &mut self,
+        rect: ScreenRect,
+        target: Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start(rect, Some(target), window, cx);
+    }
+
+    fn start(
+        &mut self,
+        rect: ScreenRect,
+        target: Option<Target>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let config = self.services.config.read(cx).clone();
+        let services = self.services.clone();
+        let capture = self.lifecycle.capture().clone();
+        let launch = |attempt, cached| Self::launch(capture, services, attempt, cached, window, cx);
+        let changed = if let Some(target) = target {
+            self.lifecycle.retry(rect, target, &config, launch)
+        } else {
+            self.lifecycle.submit(rect, &config, launch)
+        };
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn launch(
+        capture: Arc<Capture>,
+        services: Services,
+        attempt: Attempt,
+        cached: Option<(Arc<Capture>, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        cx.spawn_in(window, async move |session, cx| {
+            let rect = attempt.rect();
+            let recognized = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(pair) = cached {
+                        return Ok(pair);
+                    }
+                    let crop = capture.crop(rect)?;
+                    let text = crop.recognize()?;
+                    Ok::<_, String>((Arc::new(crop), text))
+                })
+                .await;
+            let source = recognized.as_ref().ok().map(|(_, text)| text.clone());
+            let task = session
+                .update(cx, |this, cx| {
+                    let accepted = this.lifecycle.recognized(&attempt, recognized);
+                    cx.notify();
+                    if !accepted {
+                        return None;
+                    }
+                    let source = source.expect("accepted recognition has text");
+                    let translator = services.translator.clone();
+                    let dir = services.dir.clone();
+                    let (provider, model) = attempt.target().clone();
+                    let task = services.runtime.spawn(async move {
+                        translator
+                            .translate(
+                                &dir,
+                                provider,
+                                model.as_ref(),
+                                &source,
+                                HistoryKind::Screenshot,
+                            )
+                            .await
+                    });
+                    this.lifecycle
+                        .attach_translation(&attempt, AbortRequest(task.abort_handle()))
+                        .then_some(task)
+                })
+                .ok()
+                .flatten();
+            let Some(task) = task else {
+                return;
+            };
+            let result = task
+                .await
+                .unwrap_or_else(|e| Err(format!("翻译未完成：{e}")));
+            let _ = cx.update(|window, cx| {
+                session.update(cx, |this, cx| this.finish(&attempt, result, window, cx))
+            });
+        })
+    }
+
+    fn finish(
+        &mut self,
+        attempt: &Attempt,
+        result: Result<String, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let services = self.services.clone();
+        if self.lifecycle.finish(
+            attempt,
+            result,
+            &mut (&mut *window, &mut *cx),
+            |crop, text, (_, cx)| open(Some(crop), text, cx),
+            |history, (_, cx)| {
+                services.record(
+                    history.kind,
+                    history.source_text,
+                    history.translated_text,
+                    history.engine,
+                    cx,
+                );
+            },
+            |(window, _)| window.remove_window(),
+        ) {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .lifecycle
+            .cancel(window, |window| window.remove_window())
+        {
+            cx.notify();
+        }
+    }
 }
 
 fn layout(rect: ScreenRect, area: ScreenRect, mut measure: impl FnMut(f64) -> f64) -> ScreenRect {
@@ -244,6 +439,19 @@ mod tests {
         width: 1440.,
         height: 800.,
     };
+
+    #[test]
+    fn only_the_current_selector_can_release_capture_admission() {
+        use super::Activity;
+        let mut activity = Activity::Selecting(7_u64);
+        activity.release(6);
+        assert!(matches!(activity, Activity::Selecting(7)));
+        activity.release(7);
+        assert!(matches!(activity, Activity::Idle));
+        activity = Activity::Capturing;
+        activity.release(7);
+        assert!(matches!(activity, Activity::Capturing));
+    }
 
     #[test]
     fn preserves_readable_selection_and_respects_secondary_display_edges() {
