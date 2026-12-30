@@ -1,4 +1,8 @@
 mod dictionary;
+pub use dictionary::{
+    DictionaryEntry, DictionaryForm, DictionaryPhrase, DictionaryRelatedWords, DictionaryResult,
+    DictionarySense, DictionarySynonyms,
+};
 #[cfg(test)]
 mod tests;
 mod web;
@@ -226,7 +230,8 @@ impl Translator {
         }
     }
 
-    pub async fn dictionary(&self, query: &str) -> Result<String, String> {
+    pub async fn dictionary(&self, query: &str) -> Result<DictionaryResult, String> {
+        let query = query.trim();
         let response = dictionary::request(&self.http, query)
             .timeout(Duration::from_secs(30))
             .send()

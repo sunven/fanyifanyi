@@ -28,7 +28,7 @@ use gpui_component::{
     resizable::{h_resizable, resizable_panel, v_resizable},
     v_flex,
 };
-use request::{Mode, Requests};
+use request::{Completion, Mode, Requests};
 
 actions!(fanyi, [Submit, Quit, OpenSettings, ShowMainWindow]);
 
@@ -353,9 +353,11 @@ impl Desk {
         let state = if source { &self.input } else { &self.output };
         let reading = (!source && self.requests.mode == Mode::Dictionary)
             .then(|| {
-                self.requests.result().and_then(|text| {
-                    dictionary::render(self.requests.source.trim(), text, window, cx)
-                })
+                self.requests
+                    .dictionary
+                    .as_ref()
+                    .and_then(fanyi_core::DictionaryResult::entry)
+                    .map(|entry| dictionary::render(entry, window, cx))
             })
             .flatten();
         let content = match reading {
@@ -463,18 +465,20 @@ impl Desk {
         let engine = history_engine(provider.clone(), model.as_ref());
         let task = self.services.runtime.spawn(async move {
             match sent.mode {
-                Mode::Translation => {
-                    translator
-                        .translate(
-                            &dir,
-                            provider,
-                            model.as_ref(),
-                            &sent.source,
-                            HistoryKind::Desk,
-                        )
-                        .await
-                }
-                Mode::Dictionary => translator.dictionary(sent.source.trim()).await,
+                Mode::Translation => translator
+                    .translate(
+                        &dir,
+                        provider,
+                        model.as_ref(),
+                        &sent.source,
+                        HistoryKind::Desk,
+                    )
+                    .await
+                    .map(Completion::Translation),
+                Mode::Dictionary => translator
+                    .dictionary(sent.source.trim())
+                    .await
+                    .map(Completion::Dictionary),
             }
         });
         self.running = Some((
@@ -494,7 +498,7 @@ impl Desk {
                         }
                         desk.running.take();
                         match result {
-                            Ok(text) if request.mode == Mode::Translation => {
+                            Ok(Completion::Translation(text)) => {
                                 desk.services.record(
                                     HistoryKind::Desk,
                                     request.source,
@@ -958,7 +962,8 @@ fn show_startup_error(home: PathBuf, isolated: Option<PathBuf>, error: String, c
 
 #[cfg(test)]
 mod tests {
-    use super::{HistoryProvider, Mode, Pane, Requests};
+    use super::{Completion, HistoryProvider, Mode, Pane, Requests};
+    use fanyi_core::{DictionaryEntry, DictionaryResult, DictionarySense};
 
     #[test]
     fn copy_uses_the_selected_pane_and_current_page_after_restoring_history() {
@@ -976,8 +981,29 @@ mod tests {
         assert_eq!(Pane::Result.copy_text(&requests, true), None);
         requests.mode = Mode::Dictionary;
         assert_eq!(Pane::Result.copy_text(&requests, false), None);
-        requests.dictionary = Some("春天，弹簧".into());
-        assert_eq!(Pane::Result.copy_text(&requests, false), Some("春天，弹簧"));
+        let pending = requests.begin(false, HistoryProvider::Google).unwrap();
+        let dictionary = DictionaryResult::from_entry(DictionaryEntry {
+            word: "spring".into(),
+            senses: vec![DictionarySense {
+                part_of_speech: Some("n.".into()),
+                meaning: "春天，弹簧\n\n短语\n仍是释义".into(),
+            }],
+            ..Default::default()
+        });
+        let copy = dictionary.plain_text().to_owned();
+        assert!(requests.finish(&pending, Some(Completion::Dictionary(dictionary))));
+        assert_eq!(Pane::Source.copy_text(&requests, false), Some("  spring\n"));
+        assert_eq!(
+            Pane::Result.copy_text(&requests, false),
+            Some(copy.as_str())
+        );
+        requests.mode = Mode::Translation;
+        assert_eq!(Pane::Result.copy_text(&requests, false), Some("春天"));
+        requests.mode = Mode::Dictionary;
+        assert_eq!(
+            Pane::Result.copy_text(&requests, false),
+            Some(copy.as_str())
+        );
         requests.edit("新词".into());
         assert_eq!(Pane::Result.copy_text(&requests, false), None);
     }

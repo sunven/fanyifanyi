@@ -60,7 +60,10 @@ async fn live_youdao_dictionary() {
         .dictionary("apple")
         .await
         .unwrap();
-    assert!(entry.contains("释义") && entry.contains("苹果"), "{entry}");
+    assert!(
+        entry.plain_text().contains("释义") && entry.plain_text().contains("苹果"),
+        "{entry:?}"
+    );
 }
 
 #[test]
@@ -111,24 +114,118 @@ fn dictionary_request_matches_youdao_v4_protocol() {
 fn dictionary_shows_all_sections_of_a_youdao_v4_entry() {
     // Trimmed from Easydict's good_v4.json at cfda6e2f43741a3210a290e422846f1d83742d38.
     let response = serde_json::from_str(include_str!("youdao-v4-good.json")).unwrap();
-    let entry = dictionary::entry("good", &response);
-    for row in [
-        "good  /ɡʊd/",
-        "复数  goods",
-        "比较级  better",
-        "最高级  best",
-        "n.  善，正义",
-        "good at  善于",
-        "good and  完全，非常",
-        "好的；优良的",
-        "fine, Ok, great, religious, bright",
-        "benefit, plus, mercy",
-        "goody  感伤的",
-        "goodly  漂亮的",
-        "goodish  相当好的",
-    ] {
-        assert!(entry.contains(row), "missing {row} in {entry}");
-    }
+    let result = dictionary::entry("good", &response);
+    assert_eq!(
+        result.plain_text(),
+        include_str!("youdao-v4-good.txt")
+            .strip_suffix('\n')
+            .unwrap()
+    );
+    let entry = result.entry().unwrap();
+    assert_eq!(entry.word, "good");
+    assert_eq!(entry.pronunciation.as_deref(), Some("ɡʊd"));
+    assert_eq!(entry.forms.len(), 3);
+    assert_eq!(entry.forms[1].name, "比较级");
+    assert_eq!(entry.forms[1].value, "better");
+    assert_eq!(entry.senses[0].part_of_speech.as_deref(), Some("n."));
+    assert!(entry.senses[0].meaning.starts_with("善，正义"));
+    assert_eq!(entry.phrases.len(), 2);
+    assert_eq!(entry.phrases[0].word, "good at");
+    assert_eq!(entry.phrases[0].meaning, "善于");
+    assert_eq!(entry.synonyms.len(), 2);
+    assert_eq!(entry.synonyms[0].part_of_speech.as_deref(), Some("adj."));
+    assert_eq!(
+        entry.synonyms[0].meaning.as_deref(),
+        Some("好的；优良的；愉快的；虔诚的")
+    );
+    assert_eq!(
+        entry.synonyms[0].words,
+        ["fine", "Ok", "great", "religious", "bright"]
+    );
+    assert_eq!(entry.related_words.len(), 1);
+    assert_eq!(
+        entry.related_words[0].part_of_speech.as_deref(),
+        Some("adj.")
+    );
+    assert_eq!(entry.related_words[0].words.len(), 3);
+    assert_eq!(entry.related_words[0].words[1].word, "goodly");
+    assert_eq!(
+        entry.related_words[0].words[1].meaning,
+        "漂亮的；优秀的；相当多的"
+    );
+}
+
+#[test]
+fn dictionary_copy_preserves_literal_content_and_optional_group_headings() {
+    let response = serde_json::json!({
+        "ec": {"word": {
+            "usphone": " ",
+            "wfs": [{"wf": {"name": " 复数 ", "value": "a  b"}}, null],
+            "trs": [
+                {"tran": "first\n\n短语\nstill definition"},
+                {"pos": "n./v.", "tran": "Note.  literal <英> & 中文"},
+                {"pos": "phr. v.", "tran": "  padded  "},
+                {"tran": " "}
+            ]
+        }},
+        "phrs": {"phrs": [{"headword": "a  b", "translation": "甲\n\n乙"}]},
+        "syno": {"synos": [
+            {"ws": ["one", null, " ", " two "], "tran": "词义"},
+            {"ws": ["three"], "pos": "n."},
+            {"ws": ["four"]}
+        ]},
+        "rel_word": {"rels": [
+            {"rel": {"words": [{"word": "a  b", "tran": "甲"}, null]}}
+        ]}
+    });
+    let result = dictionary::entry("  in front of 中文\n", &response);
+    assert_eq!(
+        result.plain_text(),
+        "in front of 中文\n\n词形\n 复数   a  b\n\n释义\nfirst\n\n短语\nstill definition\nn./v.  Note.  literal <英> & 中文\nphr. v.    padded  \n\n短语\na  b  甲\n\n乙\n\n同义词\n词义\none,  two \nn.\nthree\nfour\n\n同根词\na  b  甲"
+    );
+    let entry = result.entry().unwrap();
+    assert_eq!(entry.word, "in front of 中文");
+    assert!(entry.pronunciation.is_none());
+    assert_eq!(entry.forms.len(), 1);
+    assert_eq!(entry.forms[0].name, " 复数 ");
+    assert_eq!(entry.forms[0].value, "a  b");
+    assert_eq!(entry.senses.len(), 3);
+    assert_eq!(entry.senses[0].meaning, "first\n\n短语\nstill definition");
+    assert!(entry.senses[0].part_of_speech.is_none());
+    assert_eq!(entry.senses[1].part_of_speech.as_deref(), Some("n./v."));
+    assert_eq!(entry.senses[2].part_of_speech.as_deref(), Some("phr. v."));
+    assert_eq!(entry.senses[2].meaning, "  padded  ");
+    assert_eq!(entry.phrases.len(), 1);
+    assert_eq!(entry.phrases[0].word, "a  b");
+    assert_eq!(entry.phrases[0].meaning, "甲\n\n乙");
+    assert_eq!(entry.synonyms[0].words, ["one", " two "]);
+    assert!(entry.synonyms[0].part_of_speech.is_none());
+    assert!(entry.synonyms[1].meaning.is_none());
+    assert!(entry.synonyms[2].part_of_speech.is_none());
+    assert!(entry.synonyms[2].meaning.is_none());
+    assert_eq!(entry.related_words[0].words[0].word, "a  b");
+    assert!(entry.related_words[0].part_of_speech.is_none());
+}
+
+#[test]
+fn dictionary_never_infers_part_of_speech_or_sections_from_a_meaning() {
+    let response = serde_json::json!({"ec": {"word": {"trs": [
+        {"tran": "Note.  literal\n\nsecond paragraph\n\n词形\n同根词\n释义\n短语\n同义词"}
+    ]}}});
+    let result = dictionary::entry("word", &response);
+    let entry = result.entry().unwrap();
+    assert_eq!(entry.senses.len(), 1);
+    assert!(entry.senses[0].part_of_speech.is_none());
+    assert_eq!(
+        entry.senses[0].meaning,
+        response["ec"]["word"]["trs"][0]["tran"].as_str().unwrap()
+    );
+    assert!(
+        entry.forms.is_empty()
+            && entry.phrases.is_empty()
+            && entry.synonyms.is_empty()
+            && entry.related_words.is_empty()
+    );
 }
 
 #[test]
@@ -140,17 +237,23 @@ fn malformed_rows_do_not_hide_valid_dictionary_content() {
         "rel_word":{"rels":[{"rel":{"words":[{"word":"invalid"}]}}]}
     });
     assert_eq!(
-        dictionary::entry("test", &response),
+        dictionary::entry("test", &response).plain_text(),
         "test\n\n释义\nwords with spaces"
     );
+    let result = dictionary::entry("word", &serde_json::json!({"ec":{"word":{}}}));
+    assert_eq!(result.plain_text(), "word");
     assert_eq!(
-        dictionary::entry("word", &serde_json::json!({"ec":{"word":{}}})),
-        "word"
+        result.entry().unwrap(),
+        &DictionaryEntry {
+            word: "word".into(),
+            ..Default::default()
+        }
     );
-    assert_eq!(
-        dictionary::entry("word", &serde_json::json!({"ec":{"word":[]}})),
-        "没有收录这个词。"
-    );
+    for response in [serde_json::json!({}), serde_json::json!({"ec":{"word":[]}})] {
+        let result = dictionary::entry("word", &response);
+        assert!(result.entry().is_none());
+        assert_eq!(result.plain_text(), "没有收录这个词。");
+    }
 }
 
 #[tokio::test]

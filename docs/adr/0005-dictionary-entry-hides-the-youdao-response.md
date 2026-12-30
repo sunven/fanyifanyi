@@ -16,3 +16,18 @@ A response with no headword entry is not found. A sense, phrase, synonym, or rel
 
 - Tests for the response-to-entry reading live on the dictionary module, using fixture JSON. The surface does not grow a second set of path tests.
 - No new fetch seam. The existing command stays the adapter.
+
+## GPUI migration (2026-12-30)
+
+ADR 0008 supersedes the original Rust command's fetch placement: core now owns
+the fetch adapter and interpretation of the Youdao response; app owns native
+reading styles. The original rejection concerned assigning display rules to
+the old command, rather than keeping semantic interpretation in core.
+
+Core returns one immutable DictionaryResult containing an optional DictionaryEntry
+and its compatible plain text. App renders the entry's fields directly; copying,
+fallback text, and window measurement use the plain text. Headings, blank lines,
+double spaces, and punctuation inside a field are content, never an interface for
+recovering the entry's structure. Part of speech comes from the response field.
+Absent pronunciation, incomplete rows, empty sections, not-found results, and
+request failures retain the rules above. No new fetch seam is introduced.
