@@ -91,7 +91,7 @@ pub(super) fn listen(
             // The old window may have closed during the asynchronous selection read.
             if let Ok(value) = &text
                 && with_popup(&services, cx, |desk, window| {
-                    if value != &desk.requests.source {
+                    if value != desk.requests.source() {
                         return false;
                     }
                     desk.popup.as_mut().unwrap().origin = origin;
@@ -169,21 +169,25 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.error = text.as_ref().err().cloned();
-        self.requests.edit(text.unwrap_or_default());
+        self.source_error = text.as_ref().err().cloned();
+        let config = self.services.config.read(cx).clone();
+        let services = self.services.clone();
+        self.requests
+            .show_source(text.unwrap_or_default(), &config, |request| {
+                services.launch_request(request, window, cx)
+            });
         self.input.update(cx, |input, cx| {
-            input.set_value(self.requests.source.clone(), window, cx)
+            input.set_value(self.requests.source().to_owned(), window, cx)
         });
         self.output
             .update(cx, |output, cx| output.focus(window, cx));
         self.refresh_output(window, cx);
-        self.start(window, cx);
         cx.notify();
     }
 
     fn close_popup(&mut self, window: &mut Window) {
         self.services.popup_window.take();
-        self.cancel();
+        self.requests.cancel();
         window.remove_window();
     }
 
@@ -197,11 +201,13 @@ impl Desk {
     pub(super) fn render_popup(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let source_rows = self.popup.as_ref().unwrap().source_rows;
         let expanded = source_rows.is_some();
-        let has_source = !self.requests.source.is_empty();
-        let error = self
-            .error
-            .as_ref()
-            .or(self.services.history_changed.read(cx).as_ref());
+        let has_source = !self.requests.source().is_empty();
+        let state = self.requests.status();
+        let error = self.source_error.as_deref().or(state.error).or(self
+            .services
+            .history_changed
+            .read(cx)
+            .as_deref());
         div()
             .size_full()
             .flex()
@@ -230,9 +236,9 @@ impl Desk {
                             .text_sm()
                             .font_medium()
                             .text_color(cx.theme().secondary_foreground)
-                            .child(if self.requests.active.is_some() {
+                            .child(if state.active.is_some() {
                                 "翻译中…"
-                            } else if self.stopped {
+                            } else if state.stopped {
                                 "已停止"
                             } else {
                                 "快捷翻译"
@@ -257,7 +263,7 @@ impl Desk {
                                     let popup = desk.popup.as_mut().unwrap();
                                     popup.source_rows = popup.source_rows.is_none().then(|| {
                                         ui::wrapped_rows(
-                                            &desk.requests.source,
+                                            desk.requests.source(),
                                             READING_WIDTH - px(24.),
                                             px(14.),
                                             4,
@@ -300,11 +306,11 @@ impl Desk {
                         .overflow_y_scroll()
                         .text_sm()
                         .text_color(cx.theme().danger)
-                        .child(error.clone()),
+                        .child(error.to_owned()),
                 )
             })
             .when(
-                !has_source && self.error.as_deref() == Some(selection::PERMISSION_REQUIRED),
+                !has_source && self.source_error.as_deref() == Some(selection::PERMISSION_REQUIRED),
                 |panel| {
                     panel.child(
                         Button::new("open-accessibility")
@@ -312,7 +318,7 @@ impl Desk {
                             .label("打开辅助功能设置")
                             .on_click(cx.listener(|desk, _, _, cx| {
                                 if let Err(message) = selection::open_accessibility_settings() {
-                                    desk.error = Some(message.into());
+                                    desk.source_error = Some(message.into());
                                     cx.notify();
                                 }
                             })),
@@ -341,23 +347,23 @@ impl Desk {
                         .border_color(cx.theme().border)
                         .child(self.providers(cx))
                         .child(div().flex_1())
-                        .when_some(
-                            self.requests.active.as_ref().map(|request| request.id),
-                            |bar, id| {
-                                bar.child(Button::new("stop").small().label("停止").on_click(
-                                    cx.listener(move |desk, _, _, cx| {
-                                        if desk.stop_request(id) {
-                                            cx.notify();
-                                        }
-                                    }),
+                        .when_some(state.active, |bar, id| {
+                            bar.child(Button::new("stop").small().label("停止").on_click(
+                                cx.listener(move |desk, _, _, cx| {
+                                    if desk.requests.stop(id) {
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                        })
+                        .when(
+                            self.source_error.is_some() || state.error.is_some() || state.stopped,
+                            |bar| {
+                                bar.child(ui::primary("retry", "重试", cx).small().on_click(
+                                    cx.listener(|desk, _, window, cx| desk.start(window, cx)),
                                 ))
                             },
                         )
-                        .when(self.error.is_some() || self.stopped, |bar| {
-                            bar.child(ui::primary("retry", "重试", cx).small().on_click(
-                                cx.listener(|desk, _, window, cx| desk.start(window, cx)),
-                            ))
-                        })
                         .when(self.requests.result().is_some(), |bar| {
                             bar.child(
                                 ui::primary("copy", "复制译文", cx)
@@ -382,7 +388,7 @@ impl Desk {
 
     pub(super) fn resize_popup(&self, window: &mut Window, cx: &App) {
         if let Some(popup) = &self.popup {
-            let value = self.requests.result().unwrap_or(&self.requests.source);
+            let value = self.requests.result().unwrap_or(self.requests.source());
             let height =
                 popup_height(result_rows(value, cx), popup.source_rows).min(popup.max_height);
             window.resize(size(px(WIDTH), px(height as f32)));

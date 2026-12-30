@@ -11,7 +11,7 @@ mod ui;
 mod updater;
 mod updates;
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc};
 
 use fanyi_core::{
     Config, HistoryEngine, HistoryEntry, HistoryKind, HistoryProvider, HistoryStore, Translator,
@@ -28,7 +28,7 @@ use gpui_component::{
     resizable::{h_resizable, resizable_panel, v_resizable},
     v_flex,
 };
-use request::{Completion, Mode, Requests};
+use request::{Completion, Finish, Mode, Request, Requests};
 
 actions!(fanyi, [Submit, Quit, OpenSettings, ShowMainWindow]);
 
@@ -109,12 +109,12 @@ enum Pane {
 }
 
 impl Pane {
-    fn copy_text(self, requests: &Requests, composing: bool) -> Option<&str> {
-        if composing {
+    fn copy_text(self, requests: &Requests) -> Option<&str> {
+        if requests.status().composing {
             return None;
         }
         match self {
-            Self::Source => Some(requests.source.as_str()),
+            Self::Source => Some(requests.source()),
             Self::Result => requests.result(),
         }
         .filter(|text| !text.is_empty())
@@ -132,11 +132,7 @@ struct Desk {
     input: Entity<InputState>,
     output: Entity<InputState>,
     requests: Requests,
-    debounce: Option<Task<()>>,
-    running: Option<(AbortRequest, Task<()>)>,
-    composing: bool,
-    stopped: bool,
-    error: Option<String>,
+    source_error: Option<String>,
     services: Services,
     popup: Option<popup::Popup>,
     sidebar: Option<Entity<history::Sidebar>>,
@@ -167,11 +163,7 @@ impl Desk {
             input,
             output,
             requests: Requests::default(),
-            debounce: None,
-            running: None,
-            composing: false,
-            stopped: false,
-            error: None,
+            source_error: None,
             services,
             popup: None,
             sidebar: None,
@@ -193,16 +185,7 @@ impl Desk {
                 &panel,
                 window,
                 |desk, _, entry: &HistoryEntry, window, cx| {
-                    desk.cancel();
-                    desk.composing = false;
-                    desk.stopped = false;
-                    desk.error = None;
-                    desk.requests.restore(
-                        entry.source_text.clone(),
-                        entry.translated_text.clone(),
-                        entry.engine.provider.clone(),
-                        entry.engine.model_id.clone(),
-                    );
+                    desk.requests.restore(entry);
                     desk.input.update(cx, |input, cx| {
                         input.set_placeholder(source_hint(Mode::Translation), window, cx);
                         input.set_value(entry.source_text.clone(), window, cx)
@@ -229,49 +212,18 @@ impl Desk {
             let text = input.text();
             // Cursor notifications also reach this observer. Compare the rope
             // in place and only make a String for new, committed text.
-            let value =
-                (!marked && text != self.requests.source.as_str()).then(|| text.to_string());
+            let value = (!marked && text != self.requests.source()).then(|| text.to_string());
             (value, marked)
         });
-        let was_composing = std::mem::replace(&mut self.composing, marked);
-        if marked {
-            if !was_composing {
-                self.cancel();
-                cx.notify();
-            }
-            return;
-        }
-        if value.is_some_and(|text| self.requests.edit(text)) || was_composing {
-            self.cancel();
-            self.stopped = false;
-            self.error = None;
+        if self.requests.input(value, marked, |delay| {
+            cx.spawn_in(window, async move |view, cx| {
+                cx.background_executor().timer(delay).await;
+                let _ = cx.update(|window, cx| view.update(cx, |desk, cx| desk.start(window, cx)));
+            })
+        }) {
             self.refresh_output(window, cx);
-            if !self.requests.source.trim().is_empty() && self.requests.result().is_none() {
-                self.debounce = Some(cx.spawn_in(window, async move |view, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(500))
-                        .await;
-                    let _ =
-                        cx.update(|window, cx| view.update(cx, |desk, cx| desk.start(window, cx)));
-                }));
-            }
             cx.notify();
         }
-    }
-
-    fn cancel(&mut self) {
-        self.debounce.take();
-        self.running.take();
-        self.requests.active = None;
-    }
-
-    fn stop_request(&mut self, id: u64) -> bool {
-        if !self.requests.is_active(id) {
-            return false;
-        }
-        self.cancel();
-        self.stopped = true;
-        true
     }
 
     fn refresh_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -285,18 +237,19 @@ impl Desk {
     }
 
     fn switch_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
-        if self.requests.mode == mode {
+        if self.requests.mode() == mode {
             return;
         }
-        self.cancel();
-        self.requests.mode = mode;
+        self.sync_input(window, cx);
+        let config = self.services.config.read(cx).clone();
+        let services = self.services.clone();
+        self.requests.switch_mode(mode, &config, |request| {
+            services.launch_request(request, window, cx)
+        });
         self.input.update(cx, |input, cx| {
             input.set_placeholder(source_hint(mode), window, cx)
         });
-        self.stopped = false;
-        self.error = None;
         self.refresh_output(window, cx);
-        self.start(window, cx);
         cx.notify();
     }
 
@@ -307,32 +260,29 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.provider(cx) == provider && self.requests.model_id == model_id {
-            return;
+        self.sync_input(window, cx);
+        let config = self.services.config.read(cx).clone();
+        let services = self.services.clone();
+        if self
+            .requests
+            .switch_provider(provider, model_id, &config, |request| {
+                services.launch_request(request, window, cx)
+            })
+        {
+            self.refresh_output(window, cx);
+            cx.notify();
         }
-        self.cancel();
-        self.requests.provider = Some(provider);
-        self.requests.model_id = model_id;
-        self.requests.translation = None;
-        self.stopped = false;
-        self.error = None;
-        self.refresh_output(window, cx);
-        self.start(window, cx);
-        cx.notify();
     }
 
     fn provider(&self, cx: &App) -> HistoryProvider {
-        self.requests
-            .provider
-            .clone()
-            .unwrap_or_else(|| self.services.config.read(cx).translation_provider.clone())
+        self.requests.provider(self.services.config.read(cx))
     }
 
     fn pane(&self, pane: Pane, compact: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let (label, id) = match pane {
-            Pane::Source if self.requests.mode == Mode::Dictionary => ("单词", "copy-source"),
+            Pane::Source if self.requests.mode() == Mode::Dictionary => ("单词", "copy-source"),
             Pane::Source => ("原文", "copy-source"),
-            Pane::Result if self.requests.mode == Mode::Dictionary => ("释义", "copy-result"),
+            Pane::Result if self.requests.mode() == Mode::Dictionary => ("释义", "copy-result"),
             Pane::Result => ("译文", "copy-result"),
         };
         let copy = Button::new(id)
@@ -342,20 +292,19 @@ impl Desk {
             .icon(IconName::Copy)
             .label("复制")
             .tooltip(format!("复制{label}"))
-            .disabled(pane.copy_text(&self.requests, self.composing).is_none())
+            .disabled(pane.copy_text(&self.requests).is_none())
             .on_click(cx.listener(move |desk, _, window, cx| {
                 desk.sync_input(window, cx);
-                if let Some(text) = pane.copy_text(&desk.requests, desk.composing) {
+                if let Some(text) = pane.copy_text(&desk.requests) {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
                 }
             }));
         let source = matches!(pane, Pane::Source);
         let state = if source { &self.input } else { &self.output };
-        let reading = (!source && self.requests.mode == Mode::Dictionary)
+        let reading = (!source && self.requests.mode() == Mode::Dictionary)
             .then(|| {
                 self.requests
-                    .dictionary
-                    .as_ref()
+                    .dictionary()
                     .and_then(fanyi_core::DictionaryResult::entry)
                     .map(|entry| dictionary::render(entry, window, cx))
             })
@@ -408,7 +357,7 @@ impl Desk {
                 if provider == HistoryProvider::Ai && config.models.len() > 1 {
                     let view = cx.weak_entity();
                     let config = self.services.config.clone();
-                    let current = self.requests.model_id.clone();
+                    let current = self.requests.model_id().map(str::to_owned);
                     return button
                         .dropdown_caret(true)
                         .dropdown_menu_with_anchor(Corner::BottomRight, move |mut menu, _, cx| {
@@ -448,40 +397,47 @@ impl Desk {
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_input(window, cx);
-        self.debounce.take();
-        let Some(request) = self.requests.begin(
-            self.composing,
-            self.services.config.read(cx).translation_provider.clone(),
-        ) else {
-            return;
-        };
-        self.stopped = false;
-        self.error = None;
-        let provider = self.provider(cx);
-        let model = self.requests.model(self.services.config.read(cx)).cloned();
-        let dir = self.services.dir.clone();
-        let translator = self.services.translator.clone();
+        let config = self.services.config.read(cx).clone();
+        let services = self.services.clone();
+        if self.requests.start(&config, |request| {
+            services.launch_request(request, window, cx)
+        }) {
+            cx.notify();
+        }
+    }
+}
+
+impl Services {
+    fn launch_request(
+        &self,
+        request: Request,
+        window: &mut Window,
+        cx: &mut Context<Desk>,
+    ) -> (AbortRequest, Task<()>) {
+        let dir = self.dir.clone();
+        let translator = self.translator.clone();
         let sent = request.clone();
-        let engine = history_engine(provider.clone(), model.as_ref());
-        let task = self.services.runtime.spawn(async move {
-            match sent.mode {
+        let task = self.runtime.spawn(async move {
+            match sent.mode() {
                 Mode::Translation => translator
                     .translate(
                         &dir,
-                        provider,
-                        model.as_ref(),
-                        &sent.source,
+                        sent.provider()
+                            .expect("translation provider is pinned")
+                            .clone(),
+                        sent.model(),
+                        sent.source(),
                         HistoryKind::Desk,
                     )
                     .await
                     .map(Completion::Translation),
                 Mode::Dictionary => translator
-                    .dictionary(sent.source.trim())
+                    .dictionary(sent.source().trim())
                     .await
                     .map(Completion::Dictionary),
             }
         });
-        self.running = Some((
+        (
             AbortRequest(task.abort_handle()),
             cx.spawn_in(window, async move |view, cx| {
                 let result = task
@@ -490,33 +446,25 @@ impl Desk {
                 let _ = cx.update(|window, cx| {
                     view.update(cx, |desk, cx| {
                         desk.sync_input(window, cx);
-                        if !desk
-                            .requests
-                            .finish(&request, result.as_ref().ok().cloned())
-                        {
+                        let Finish::Accepted { history } = desk.requests.finish(&request, result)
+                        else {
                             return;
-                        }
-                        desk.running.take();
-                        match result {
-                            Ok(Completion::Translation(text)) => {
-                                desk.services.record(
-                                    HistoryKind::Desk,
-                                    request.source,
-                                    text,
-                                    engine,
-                                    cx,
-                                );
-                            }
-                            Err(error) => desk.error = Some(error),
-                            _ => {}
+                        };
+                        if let Some(history) = history {
+                            desk.services.record(
+                                history.kind,
+                                history.source_text,
+                                history.translated_text,
+                                history.engine,
+                                cx,
+                            );
                         }
                         desk.refresh_output(window, cx);
                         cx.notify();
                     })
                 });
             }),
-        ));
-        cx.notify();
+        )
     }
 }
 
@@ -532,7 +480,7 @@ impl Desk {
     fn toolbar(&self, narrow: bool, cx: &Context<Self>) -> Div {
         let modes =
             [(Mode::Translation, "翻译"), (Mode::Dictionary, "词典")].map(|(mode, label)| {
-                ui::segment(label, label, self.requests.mode == mode, cx)
+                ui::segment(label, label, self.requests.mode() == mode, cx)
                     .w(px(72.))
                     .h_7()
                     .on_click(
@@ -585,18 +533,19 @@ impl Desk {
     }
 
     fn footer(&self, narrow: bool, cx: &Context<Self>) -> Div {
-        let translation = self.requests.mode == Mode::Translation;
-        let status = if self.composing {
+        let translation = self.requests.mode() == Mode::Translation;
+        let state = self.requests.status();
+        let status = if state.composing {
             "正在输入"
-        } else if self.requests.active.is_some() {
+        } else if state.active.is_some() {
             if translation {
                 "正在翻译…"
             } else {
                 "正在查词…"
             }
-        } else if self.stopped {
+        } else if state.stopped {
             "已停止"
-        } else if self.error.is_some() {
+        } else if state.error.is_some() {
             "查询失败"
         } else if self.requests.result().is_some() {
             "已完成"
@@ -613,29 +562,28 @@ impl Desk {
                 .child(
                     div()
                         .font(ui::numeric_font(cx))
-                        .child(format!("{} 个字符", self.requests.source.chars().count())),
+                        .child(format!("{} 个字符", self.requests.source().chars().count())),
                 )
                 .child(div().h_3().w_px().bg(cx.theme().input))
                 .child(status)
         };
-        let action = if let Some(request) = &self.requests.active {
-            let id = request.id;
+        let action = if let Some(id) = state.active {
             Button::new("stop")
                 .label("停止")
                 .on_click(cx.listener(move |desk, _, _, cx| {
-                    if desk.stop_request(id) {
+                    if desk.requests.stop(id) {
                         cx.notify();
                     }
                 }))
         } else {
-            let label = if self.error.is_some() || self.stopped {
+            let label = if state.error.is_some() || state.stopped {
                 "重试"
             } else if translation {
                 "翻译"
             } else {
                 "查词"
             };
-            let disabled = !self.requests.can_begin(self.composing);
+            let disabled = !self.requests.can_start();
             let submit = if disabled {
                 Button::new("submit")
                     .disabled(true)
@@ -677,11 +625,13 @@ impl Render for Desk {
             Err(error) => std::slice::from_ref(error),
         };
         let errors = self
+            .requests
+            .status()
             .error
-            .iter()
-            .chain(self.services.history_changed.read(cx).iter())
-            .chain(warnings.iter())
-            .map(|error| div().py_1().child(error.clone()))
+            .into_iter()
+            .chain(self.services.history_changed.read(cx).as_deref())
+            .chain(warnings.iter().map(String::as_str))
+            .map(|error| div().py_1().child(error.to_owned()))
             .collect::<Vec<_>>();
         let width = window.viewport_size().width;
         let narrow = width < ui::TWO_PANES;
@@ -744,9 +694,10 @@ impl Render for Desk {
                     .px_4()
                     .children(errors),
             )
-            .when(!history_only || self.requests.active.is_some(), |desk| {
-                desk.child(self.footer(narrow, cx))
-            })
+            .when(
+                !history_only || self.requests.status().active.is_some(),
+                |desk| desk.child(self.footer(narrow, cx)),
+            )
             .into_any_element()
     }
 }
@@ -962,26 +913,42 @@ fn show_startup_error(home: PathBuf, isolated: Option<PathBuf>, error: String, c
 
 #[cfg(test)]
 mod tests {
-    use super::{Completion, HistoryProvider, Mode, Pane, Requests};
-    use fanyi_core::{DictionaryEntry, DictionaryResult, DictionarySense};
+    use super::{AbortRequest, Completion, HistoryProvider, Mode, Pane, Requests, history_engine};
+    use fanyi_core::{
+        DictionaryEntry, DictionaryResult, DictionarySense, HistoryEntry, HistoryKind,
+    };
+    use gpui::Task;
 
     #[test]
     fn copy_uses_the_selected_pane_and_current_page_after_restoring_history() {
         let mut requests = Requests::default();
-        assert_eq!(Pane::Source.copy_text(&requests, false), None);
-        requests.restore(
-            "  spring\n".into(),
-            "春天".into(),
-            HistoryProvider::Google,
-            None,
-        );
-        assert_eq!(Pane::Source.copy_text(&requests, false), Some("  spring\n"));
-        assert_eq!(Pane::Result.copy_text(&requests, false), Some("春天"));
-        assert_eq!(Pane::Source.copy_text(&requests, true), None);
-        assert_eq!(Pane::Result.copy_text(&requests, true), None);
-        requests.mode = Mode::Dictionary;
-        assert_eq!(Pane::Result.copy_text(&requests, false), None);
-        let pending = requests.begin(false, HistoryProvider::Google).unwrap();
+        assert_eq!(Pane::Source.copy_text(&requests), None);
+        requests.restore(&HistoryEntry {
+            id: "saved".into(),
+            completed_at: 0,
+            kind: HistoryKind::Desk,
+            source_text: "  spring\n".into(),
+            translated_text: "春天".into(),
+            engine: history_engine(HistoryProvider::Google, None),
+            favorite: false,
+        });
+        assert_eq!(Pane::Source.copy_text(&requests), Some("  spring\n"));
+        assert_eq!(Pane::Result.copy_text(&requests), Some("春天"));
+        requests.input(None, true, |_| panic!("composition must not schedule"));
+        assert_eq!(Pane::Source.copy_text(&requests), None);
+        assert_eq!(Pane::Result.copy_text(&requests), None);
+        requests.input(None, false, |_| panic!("the cached result must be reused"));
+        let config = fanyi_core::Config::default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut pending = None;
+        requests.switch_mode(Mode::Dictionary, &config, |request| {
+            pending = Some(request);
+            let task = runtime.spawn(std::future::pending::<()>());
+            (AbortRequest(task.abort_handle()), Task::ready(()))
+        });
+        assert_eq!(Pane::Result.copy_text(&requests), None);
         let dictionary = DictionaryResult::from_entry(DictionaryEntry {
             word: "spring".into(),
             senses: vec![DictionarySense {
@@ -991,20 +958,17 @@ mod tests {
             ..Default::default()
         });
         let copy = dictionary.plain_text().to_owned();
-        assert!(requests.finish(&pending, Some(Completion::Dictionary(dictionary))));
-        assert_eq!(Pane::Source.copy_text(&requests, false), Some("  spring\n"));
-        assert_eq!(
-            Pane::Result.copy_text(&requests, false),
-            Some(copy.as_str())
-        );
-        requests.mode = Mode::Translation;
-        assert_eq!(Pane::Result.copy_text(&requests, false), Some("春天"));
-        requests.mode = Mode::Dictionary;
-        assert_eq!(
-            Pane::Result.copy_text(&requests, false),
-            Some(copy.as_str())
-        );
-        requests.edit("新词".into());
-        assert_eq!(Pane::Result.copy_text(&requests, false), None);
+        assert!(matches!(
+            requests.finish(&pending.unwrap(), Ok(Completion::Dictionary(dictionary))),
+            super::request::Finish::Accepted { history: None }
+        ));
+        assert_eq!(Pane::Source.copy_text(&requests), Some("  spring\n"));
+        assert_eq!(Pane::Result.copy_text(&requests), Some(copy.as_str()));
+        requests.switch_mode(Mode::Translation, &config, |_| panic!("cached translation"));
+        assert_eq!(Pane::Result.copy_text(&requests), Some("春天"));
+        requests.switch_mode(Mode::Dictionary, &config, |_| panic!("cached dictionary"));
+        assert_eq!(Pane::Result.copy_text(&requests), Some(copy.as_str()));
+        requests.input(Some("新词".into()), false, |_| Task::ready(()));
+        assert_eq!(Pane::Result.copy_text(&requests), None);
     }
 }
